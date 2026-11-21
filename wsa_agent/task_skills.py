@@ -850,8 +850,8 @@ def skill_read_directive(
     if pending:
         batch_arg = ",".join(pending)
         lines.append(
-            f"STEP 1 (REQUIRED before planning or editing code): Call `read_skill(name=\"{batch_arg}\")` "
-            "to load these appointed WSA skills in compressed form, then follow every rule in them:"
+            f"MANDATORY FIRST ACTION — MUST READ RELEVANT SKILLS FIRST: You MUST call `read_skill(name=\"{batch_arg}\")` "
+            "as your VERY FIRST tool call before inspecting files, planning, or editing code. Do NOT skip reading relevant skills:"
         )
     elif all_names:
         lines.append(
@@ -885,7 +885,7 @@ def skill_read_directive(
     except Exception:
         pass
     lines.append(
-        "Need another skill? Call `read_skill(name=\"catalog\")` to browse all 18 WSA skills."
+        f"Need another skill? Call `read_skill(name=\"catalog\")` to browse all {len(SKILL_SPECS)} WSA skills."
     )
     return "\n".join(lines)
 
@@ -905,7 +905,7 @@ def list_skills_catalog() -> str:
             if spec.category != cat_key:
                 continue
             lines.append(f"- {spec.name} ({spec.source}): {spec.tagline}")
-    lines.append("\nUsage: read_skill(name=\"impeccable,threejs-skills\") or read_skill(name=\"security-audit\", mode=\"full\")")
+    lines.append("\nUsage: read_skill(name=\"design-craft,engineering-workflow\") or read_skill(name=\"security-guardrails\", mode=\"full\")")
     return "\n".join(lines)
 
 

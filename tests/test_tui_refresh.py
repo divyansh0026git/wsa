@@ -67,3 +67,40 @@ def test_footer_shows_full_account_model_and_permissions_at_all_widths(tmp_path)
         assert 'bypass permissions on' in joined
     state.active_account_email = 'changed@example.com'
     assert 'changed@example.com' in main._build_bottom_toolbar(state)
+
+
+def test_footer_and_resume_surface_nondefault_team_mode(tmp_path):
+    import json
+    import re
+    from wsa_agent import __main__ as main
+
+    state = SessionState(project_root=tmp_path)
+    assert "team:" not in re.sub(r"\x1b\[[0-9;]*m", "", main._build_bottom_toolbar(state))
+
+    state.team_mode = "off"
+    bar_off = re.sub(r"\x1b\[[0-9;]*m", "", main._build_bottom_toolbar(state))
+    assert "team:off" in bar_off
+
+    state.team_mode = "on"
+    bar_on = re.sub(r"\x1b\[[0-9;]*m", "", main._build_bottom_toolbar(state))
+    assert "team:on" in bar_on
+
+    sess_file = tmp_path / "saved.json"
+    sess_file.write_text(
+        json.dumps({"project_root": str(tmp_path), "team_mode": "off", "turn_count": 3}),
+        encoding="utf-8",
+    )
+    resumed_state = SessionState(project_root=tmp_path)
+    out_stream = io.StringIO()
+    with patch.object(renderer, "console", Console(file=out_stream, width=120)), \
+         patch.object(resumed_state, "list_saved_sessions", return_value=[{
+             "project": str(tmp_path),
+             "turns": 3,
+             "saved_at": "2026-11-21 21:00:00",
+             "file": sess_file,
+             "name": sess_file.name,
+         }]), \
+         patch("builtins.input", return_value="y"):
+        assert main._try_resume(resumed_state) is True
+    assert resumed_state.team_mode == "off"
+    assert "Orchestrator (/team) is OFF in this resumed session" in out_stream.getvalue()

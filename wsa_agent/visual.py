@@ -1577,6 +1577,7 @@ def capture_visual_inspection(
     viewport_reports: List[Dict[str, Any]] = []
     primary_png: Optional[bytes] = None
     action_log: List[str] = []
+    diff_bytes: Optional[bytes] = None
     diff_pct: Optional[float] = None
     eval_results: List[Dict[str, Any]] = []
 
@@ -1702,8 +1703,8 @@ def capture_visual_inspection(
                     "path": str(shot_path),
                     "size_kb": max(1, len(p_bytes) // 1024),
                 })
-            # Save diff tile as a diagnostic image on disk if computed, but never stitch into primary sheet
-            if diff_bytes and (include_diff or diff_pct is not None):
+            # Save diff tile as a diagnostic image on disk only when explicitly requested, never stitch into primary sheet
+            if diff_bytes and include_diff:
                 diff_path = shots_dir / f"visual_diff_{ts}.png"
                 diff_path.write_bytes(diff_bytes)
                 individual_images.append({
@@ -1771,8 +1772,7 @@ def format_visual_report(
                 st = ev.get("result") or {}
                 lines.append(f"  state -> scrollY={st.get('scrollY')}/{st.get('maxScrollY')}px, active={st.get('activeElement')}, title={json.dumps(st.get('title'))}")
     if res.get("diff_pct") is not None:
-        lines.append(f"PIXEL DIFF: {res['diff_pct']:.2f}% pixels changed vs previous capture")
-        lines.append(f"Pixel diff vs previous capture: {res['diff_pct']:.2f}% pixels changed")
+        lines.append(f"PIXEL DIFF — Pixel diff vs previous capture: {res['diff_pct']:.2f}% pixels changed")
 
     passed = bool(res.get("viewports")) and not any(res.get(k) for k in ("console_errors", "page_exceptions", "failed_requests"))
     for vp in res.get("viewports") or []:
@@ -1880,5 +1880,4 @@ def format_visual_report(
     if suppressed:
         lines.append(f"WebGL-Disabled Fallback Notices: {len(suppressed)} expected context-creation log(s) suppressed")
     lines.append("Visual checks: pass" if passed else "Visual checks: fail")
-    return "\n".join(lines)
     return "\n".join(lines)

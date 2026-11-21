@@ -25,7 +25,7 @@ from .task_skills import (
     skill_guidance,
     skill_read_directive,
 )
-from .session import SessionState, is_provider_thread_url
+from .session import SessionState, is_provider_thread_url, normalize_web_model
 from .client import WSAClient, ProviderLimitError, PromptTooLongError
 from .visual_status import VisualReviewTracker, describe_capture_viewports
 from .tools import (
@@ -1450,6 +1450,12 @@ _BATCH_READ_ONLY_TOOLS = frozenset({
 _READ_REPEAT_TOOLS = frozenset({
     "read_file", "search_files", "glob_files", "list_dir", "get_file_outline", "get_file_info",
 })
+_SYS_REFRESH_TOOLS = frozenset({
+    "write_file", "patch_file", "apply_patch", "delete_file", "move_file", "copy_file",
+    "rollback", "remember", "set_dynamic_rule", "remove_dynamic_rule",
+    "create_custom_tool", "remove_custom_tool",
+    "run_command", "run_python", "install_dependencies", "install_runtime",
+})
 _PROJECT_CHECK_CMD_RE = re.compile(
     r"\b(?:pytest|unittest|py_compile|compileall|mypy|pyright|ruff|flake8|"
     r"vitest|jest|playwright|tsc|eslint|phpunit|rspec|ctest|"
@@ -1822,6 +1828,7 @@ def _maybe_anti_laziness_nudge(
         missing_appointed_skills
         and tool_calls_count == 0
         and tail_line
+        and not re.match(r"^(?:done|completed|finished)\b", content.strip(), re.I)
         and not re.search(r'[.!?"\'\)\]`:]\s*$', tail_line)
     )
     # Only flag "would you like me to..." punts when code work is NOT yet verified/completed
@@ -2048,6 +2055,10 @@ def _reset_provider_chats_for_account_change(
     elif hasattr(state, "chat_urls") and isinstance(state.chat_urls, dict):
         for _pm in providers:
             state.chat_urls.pop(_pm, None)
+    if hasattr(state, "loaded_skills") and isinstance(state.loaded_skills, set):
+        _cur_m = normalize_web_model(getattr(state, "model", None) or getattr(state, "selected_model", None))
+        if not providers or (_cur_m and _cur_m in {normalize_web_model(p) or str(p or "").strip().lower() for p in providers}):
+            state.loaded_skills.clear()
 
     # Only invalidate URLs actually removed by this provider-scoped reset.
     # Sending every saved URL also invalidates unrelated providers server-side.
@@ -2602,13 +2613,27 @@ def execute_agent_loop(
     elif persist_to_state:
         messages.extend(state.messages)
     outgoing_content = user_content
-    active_appointment: Optional[SkillAppointment] = None
-    if role == "main" and not free_mode:
-        active_appointment = skill_appointment if isinstance(skill_appointment, SkillAppointment) else analyze_prompt_skills(user_input)
+    _eff_m = model_override or getattr(state, "model", None)
+    _has_existing_url = bool(
+        chat_url_override
+        or ((getattr(state, "chat_urls", {}) or {}).get(_eff_m) if role == "main" else False)
+        or (getattr(state, "active_chat_url", "") if role == "main" and _eff_m == getattr(state, "model", None) else "")
+    )
+    is_fresh_chat_turn = bool(
+        new_chat_override is True
+        or getattr(state, "_force_new_chat_next", False)
+        or not _has_existing_url
+    )
+    active_appointment: Optional[SkillAppointment] = (
+        skill_appointment
+        if isinstance(skill_appointment, SkillAppointment)
+        else (analyze_prompt_skills(user_input) if (role == "main" and not free_mode) else None)
+    )
+    if role == "main" and not free_mode and active_appointment is not None:
         if active_appointment.skills or active_appointment.requires_security_pass:
             block = skill_read_directive(
                 active_appointment,
-                already_loaded=getattr(state, "loaded_skills", ()),
+                already_loaded=() if is_fresh_chat_turn else getattr(state, "loaded_skills", ()),
             )
             if block:
                 if isinstance(user_content, list):
@@ -2640,11 +2665,12 @@ def execute_agent_loop(
     written_this_turn: Set[str] = set()
     verified_this_turn: Set[str] = set()
     skills_read_this_turn: Set[str] = set()
+    skill_reminder_injected: bool = False
     active_requires_security_pass: bool = bool(
         role == "main" and active_appointment is not None and active_appointment.requires_security_pass
     )
     security_skills_read_this_turn: bool = bool(
-        {"security-audit", "semgrep-guardrails"} & set(getattr(state, "loaded_skills", set()))
+        {"security-guardrails", "security-audit", "semgrep-guardrails"} & set(getattr(state, "loaded_skills", set()))
     )
     verified_after_last_edit: bool = True
     browser_verified_after_ui_edit: bool = True
@@ -2891,6 +2917,7 @@ def execute_agent_loop(
             cur_status_hint = last_tool_hint
             prompt_too_long_retries = 0
             composer_submit_retries = 0
+            round_mutated_sys = False
 
             def _apply_model_failover(
                 next_model: str,
@@ -3485,12 +3512,12 @@ def execute_agent_loop(
                 else:
                     state.active_chat_url = c_url
                     effective_chat_url = c_url
-                    cur_scope = f"{effective_model}:{role}"
-                    if concept_synced_scope_this_turn == cur_scope:
-                        if not isinstance(getattr(state, "_concept_synced_keys", None), set):
-                            state._concept_synced_keys = set()
-                        state._concept_synced_keys.add(f"{cur_scope}:{c_url}")
-                        concept_synced_scope_this_turn = None
+                cur_scope = f"{effective_model}:{role}"
+                if concept_synced_scope_this_turn == cur_scope:
+                    if not isinstance(getattr(state, "_concept_synced_keys", None), set):
+                        state._concept_synced_keys = set()
+                    state._concept_synced_keys.add(f"{cur_scope}:{c_url}")
+                    concept_synced_scope_this_turn = None
 
             usage = response.get("usage", {})
             state.total_tokens_in += usage.get("prompt_tokens", 0)
@@ -3666,10 +3693,11 @@ def execute_agent_loop(
                         new_messages.append(override_msg)
                         continue
                 if enforce_verify_gate and not is_workflow_refusal:
+                    _loaded_ref = set() if is_fresh_chat_turn else set(getattr(state, "loaded_skills", set()))
                     missing_skills = tuple(
                         s
                         for s in (active_appointment.skills if active_appointment else ())
-                        if s not in skills_read_this_turn and s not in getattr(state, "loaded_skills", set())
+                        if s not in skills_read_this_turn and s not in _loaded_ref
                     )
                     nudge = _maybe_anti_laziness_nudge(
                         content=sanitized_content,
@@ -3698,7 +3726,7 @@ def execute_agent_loop(
                             if not quiet_ui:
                                 R.print_info(
                                     "Website security fixing pass active — forcing web agent to read security skills "
-                                    "(security-audit, semgrep-guardrails) and harden code…"
+                                    "(security-guardrails) and harden code…"
                                 )
                             last_tool_hint = "Running post-build security audit & hardening…"
                         elif kind == "verify":
@@ -4024,7 +4052,7 @@ def execute_agent_loop(
                             skills_read_this_turn.add(norm_s)
                             if hasattr(state, "loaded_skills") and isinstance(state.loaded_skills, set):
                                 state.loaded_skills.add(norm_s)
-                            if norm_s in ("security-audit", "semgrep-guardrails"):
+                            if norm_s in ("security-guardrails", "security-audit", "semgrep-guardrails"):
                                 security_skills_read_this_turn = True
                                 security_verified_after_edit = True
                 if name == "rollback" and not is_err and str(args.get("action") or "rollback").lower() == "rollback":
@@ -4085,6 +4113,8 @@ def execute_agent_loop(
                     if (visual_clean or (defer_visual_gate and not is_err and not has_console_errors)) and not tests_exist:
                         verified_after_last_edit = True
 
+                if name in _SYS_REFRESH_TOOLS:
+                    round_mutated_sys = True
                 _record_tool_history(state, {
                     "turn": state.turn_count,
                     "role": role,
@@ -4176,6 +4206,26 @@ def execute_agent_loop(
                     "\n\n[System Warning — Dropped Tool Block(s) Detected]: Additional tool_call block(s) in your response "
                     f"could not be parsed ({'; '.join(dropped_warnings[:4])}). Fix JSON/schema errors and re-emit ONLY missing ```tool_call block(s)."
                 )
+
+            if (
+                not free_mode
+                and not skill_reminder_injected
+                and active_appointment is not None
+                and active_appointment.skills
+                and tool_result_messages
+            ):
+                _loaded_ref = set() if is_fresh_chat_turn else set(getattr(state, "loaded_skills", set()))
+                unread_now = [
+                    s for s in active_appointment.skills
+                    if s not in skills_read_this_turn and s not in _loaded_ref
+                ]
+                if unread_now:
+                    skill_reminder_injected = True
+                    csv = ",".join(unread_now[:4])
+                    tool_result_messages[-1]["content"] += (
+                        f"\n\n[MANDATORY SKILL REQUIREMENT]: You skipped reading the appointed relevant WSA skill(s) ({csv}). "
+                        f"You MUST call `read_skill(name=\"{csv}\")` in your NEXT tool_call batch before continuing planning or code edits."
+                    )
 
             if (
                 tests_exist
@@ -4375,7 +4425,7 @@ def execute_agent_loop(
                         "text": (
                             "[Visual Attachment]: Inspect the attached capture ("
                             + ", ".join(im.get("filename", "image") for im in pending_imgs)
-                            + ") and telemetry (`[1][2][3]` Set-of-Mark badges).\n"
+                            + ") and visual telemetry (with `[1][2][3]` Set-of-Mark boxes when `annotate=True`).\n"
                             "Verify 3D scene rendering, background continuity, readability, and layout integrity against user goals. "
                             "If intentional design choices or false positives are flagged (e.g. intentional header transparency or animation diff), "
                             "pass `accepted_flags=['<FLAG>']` in `visual_inspect` or note them in your summary. "
@@ -4388,7 +4438,7 @@ def execute_agent_loop(
                     vis_msg = {"role": "user", "content": visual_parts}
                     messages.append(vis_msg)
                     new_messages.append(vis_msg)
-            if messages and messages[0].get("role") == "system":
+            if round_mutated_sys and messages and messages[0].get("role") == "system":
                 messages[0] = _make_system_msg(effective_model)
             if (round_num + 1) % 5 == 0:
                 _checkpoint_turn_progress(partial=True)
@@ -4731,11 +4781,6 @@ def _judge_workflow(user_input: str, state: SessionState, client: WSAClient, fal
     while True:
         sr = None
         try:
-            active_url = (
-                getattr(state, "active_chat_url", "")
-                or (getattr(state, "chat_urls", {}) or {}).get(state.model)
-                or ""
-            )
             try:
                 sr = R.StreamRenderer(
                     round_num=0,
@@ -4763,8 +4808,8 @@ def _judge_workflow(user_input: str, state: SessionState, client: WSAClient, fal
                 model=state.model,
                 use_tools=False,
                 session_id=f"{state.session_id}:role:workflow_router",
-                chat_url=active_url or None,
-                new_chat=False,
+                chat_url=None,
+                new_chat=True,
             )
             if sr is not None:
                 stream_kwargs["on_thinking"] = sr.feed_thinking
@@ -4782,10 +4827,6 @@ def _judge_workflow(user_input: str, state: SessionState, client: WSAClient, fal
                 c_url = str(um.get("chat_url") or "")
                 if c_url and is_provider_thread_url(c_url):
                     state._router_chat_url = c_url
-                    if not getattr(state, "active_chat_url", ""):
-                        state.active_chat_url = c_url
-                        if hasattr(state, "chat_urls") and isinstance(state.chat_urls, dict):
-                            state.chat_urls[state.model] = c_url
             raw = str(response.get("content") or "").strip()
             thinking = str(response.get("thinking") or "").strip()
             decision = _parse_workflow_decision(raw)

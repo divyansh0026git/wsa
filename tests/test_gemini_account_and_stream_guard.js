@@ -526,7 +526,7 @@ console.log("--> Testing Turn 2+ historical thoughts isolation, lm-input-redesig
   vm.runInNewContext("(" + bg._domInstallPageRuntimeFn.toString() + ")()", sb2);
   const rt2 = sb2.__wsaRuntime;
 
-  assert.strictEqual(rt2.rev, 10, "Gemini runtime rev must be 10");
+  assert.strictEqual(rt2.rev, 11, "Gemini runtime rev must be 11");
   assert.strictEqual(rt2.readModePickerBadge(), "Neon High", "Should parse Neon High badge");
   assert.strictEqual(rt2.findEditor(), qlEd, "findEditor must skip .ql-clipboard and pick .ql-editor");
   assert.strictEqual(rt2.detectGeminiBusy(), false, "Historical completed turn + stale announcer must NOT trigger detectGeminiBusy()");
@@ -577,6 +577,302 @@ console.log("--> Testing Turn 2+ historical thoughts isolation, lm-input-redesig
   delete sb2.__wsaActiveJob;
 
   console.log("   [PASS] Turn 2+ historical isolation, lm-input-redesign, ql-clipboard skip & fast 25K passed.");
+
+  // Check ChatGPT runtime + __wsaDomUtils rev 13:
+  // 1) Long text skips execCommand("insertText") on ChatGPT/Claude/DeepSeek/Venice
+  // 2) ChatGPT imageGen pollTurn waits past 20s on "Creating image" / pending img, and keeps 1024x1024 mockup even if alt mentions logo/profile
+  let cgExecCalls = 0;
+  let cgReplaceCalls = 0;
+  let cgNow = 1_700_000_000_000;
+  const FakeDate = class extends Date {
+    constructor(...args) { super(...(args.length ? args : [cgNow])); }
+    static now() { return cgNow; }
+  };
+
+  const cgRoot = new DomNode("div");
+  const cgEditor = new DomNode("div", { id: "prompt-textarea", contenteditable: "true", role: "textbox" }, "ProseMirror");
+  const cgSend = new DomNode("button", { "data-testid": "send-button", "aria-label": "Send prompt" }, "bg-composer-primary");
+  const cgForm = new DomNode("form");
+  cgForm.appendChild(cgEditor);
+  cgForm.appendChild(cgSend);
+  cgRoot.appendChild(cgForm);
+
+  const origCgReplace = cgEditor.replaceChildren.bind(cgEditor);
+  cgEditor.replaceChildren = (...a) => { cgReplaceCalls++; return origCgReplace(...a); };
+
+  const origMatchesSimple = DomNode.prototype._matchesSimple;
+  DomNode.prototype._matchesSimple = function(s) {
+    if (s === "div.ProseMirror[contenteditable='true']#prompt-textarea") return this.attrs.id === "prompt-textarea" && this.attrs.contenteditable === "true";
+    if (s === "button[data-testid='send-button']") return this.tagName === "BUTTON" && this.attrs["data-testid"] === "send-button";
+    if (s === "[data-message-author-role='assistant']") return this.attrs["data-message-author-role"] === "assistant";
+    if (s === ".markdown") return this.classList.contains("markdown");
+    return origMatchesSimple.call(this, s);
+  };
+
+  try {
+    const cgSb = {
+      Element: DomNode,
+      Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+      document: {
+        documentElement: new DomNode("html"),
+        body: cgRoot,
+        createElement: (t) => new DomNode(t),
+        createTextNode: (t) => ({ nodeType: 3, textContent: t, nodeValue: t }),
+        createDocumentFragment: () => new DomNode("#fragment"),
+        execCommand: () => { cgExecCalls++; return true; },
+        querySelectorAll: (s) => cgRoot.querySelectorAll(s),
+        querySelector: (s) => cgRoot.querySelector(s),
+      },
+      InputEvent: function(t, o) { this.type = t; Object.assign(this, o || {}); },
+      Event: function(t, o) { this.type = t; Object.assign(this, o || {}); },
+      PointerEvent: function(t, o) { this.type = t; Object.assign(this, o || {}); },
+      MouseEvent: function(t, o) { this.type = t; Object.assign(this, o || {}); },
+      KeyboardEvent: function(t, o) { this.type = t; Object.assign(this, o || {}); },
+      getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1" }),
+      Date: FakeDate,
+      setTimeout: (fn) => { fn(); return 1; },
+      clearTimeout: () => {},
+      location: { href: "https://chatgpt.com/c/test-cg-img", pathname: "/c/test-cg-img" },
+      console: { log: () => {}, warn: () => {}, error: () => {} },
+    };
+    cgSb.window = cgSb;
+    cgSb.globalThis = cgSb;
+    vm.runInNewContext("(" + bg._installWsaDomUtilsFn.toString() + ")()", cgSb);
+    vm.runInNewContext("(" + bg._chatgptInstallPageRuntimeFn.toString() + ")()", cgSb);
+
+    const du = cgSb.__wsaDomUtils;
+    const cgRt = cgSb.__wsaChatgptRuntime;
+    assert.strictEqual(du.rev, 14, "__wsaDomUtils rev must be 14");
+    assert.strictEqual(cgRt.rev, 11, "__wsaChatgptRuntime rev must be 11");
+
+    // 1) Long text on generic ProseMirror must skip execCommand("insertText")
+    const longPrompt = Array.from({ length: 120 }, (_, i) => `Row ${i}: ` + "Y".repeat(20)).join("\n");
+    du.setEditablePromptText(cgEditor, longPrompt);
+    assert.strictEqual(cgExecCalls, 0, "Long text must skip execCommand('insertText') in __wsaDomUtils");
+    assert.ok(cgReplaceCalls >= 1, "Long text should fall back to replaceChildren when ClipboardEvent isn't handled");
+
+    // 2) ChatGPT imageGen waits past 25s while Creating image + pending <img>, then accepts 1024x1024 logo/profile UI mockup
+    const asstTurn = new DomNode("div", { "data-message-author-role": "assistant", "data-message-id": "msg-cg-1" });
+    const mdNode = new DomNode("div", {}, "markdown", "Creating image");
+    const smallAvatar = new DomNode("img", { src: "https://example.com/a.png", alt: "avatar" });
+    smallAvatar.complete = true; smallAvatar.naturalWidth = 32; smallAvatar.naturalHeight = 32;
+    const genImg = new DomNode("img", { src: "https://example.com/ui.png", alt: "Studio dashboard with company logo and profile sidebar" });
+    genImg.complete = false; genImg.naturalWidth = 0; genImg.naturalHeight = 0;
+    asstTurn.appendChild(mdNode);
+    asstTurn.appendChild(smallAvatar);
+    asstTurn.appendChild(genImg);
+    cgRoot.appendChild(asstTurn);
+
+    cgRt.turns["req-cg-img"] = {
+      startedAt: cgNow,
+      lastChangeAt: cgNow,
+      lastRetryAt: cgNow,
+      lastText: "",
+      lastThinking: "",
+      prompt: "Generate an image of a dark studio dashboard UI",
+      imageGen: true,
+      hasGeneratedImage: false,
+      lastImageCount: 0,
+      submitRetries: 0,
+      beforeTurnCount: 0,
+      beforeTurnKeys: [],
+      beforeLastText: "",
+      beforeLastThinking: "",
+      beforeBanner: "",
+      sawActivity: true,
+      sawStop: true,
+      sawEditorCleared: true,
+      modelBadge: "ChatGPT",
+    };
+
+    const p0 = du.pollTurn(cgRt, "req-cg-img", { label: "ChatGPT", defaultModel: "ChatGPT Web" });
+    assert.strictEqual(p0.done, false, "Must not finish immediately while Creating image / pending img");
+    cgNow += 25_000;
+    const p25s = du.pollTurn(cgRt, "req-cg-img", { label: "ChatGPT", defaultModel: "ChatGPT Web" });
+    assert.strictEqual(p25s.done, false, "Must still wait at 25s while ChatGPT is creating image");
+
+    // Image finishes rendering with logo/profile mentioned inside alt text
+    genImg.complete = true;
+    genImg.naturalWidth = 1024;
+    genImg.naturalHeight = 1024;
+    cgNow += 500;
+    const pLoaded = du.pollTurn(cgRt, "req-cg-img", { label: "ChatGPT", defaultModel: "ChatGPT Web" });
+    assert.strictEqual(pLoaded.done, false, "Wait short settle window after image paints");
+    cgNow += 3000;
+    const pSettled = du.pollTurn(cgRt, "req-cg-img", { label: "ChatGPT", defaultModel: "ChatGPT Web" });
+    assert.strictEqual(pSettled.done, true, "Must complete cleanly once 1024x1024 UI mockup settles (not filtered by logo/profile alt)");
+
+    console.log("   [PASS] ChatGPT imageGen wait/extraction + cross-provider long-text zero-freeze passed.");
+  } finally {
+    DomNode.prototype._matchesSimple = origMatchesSimple;
+  }
+
+  // Check Claude 2nd-account limit detection with 26KB prompt, composer wrapper, plain Tailwind div, disabled Send, and stale streaming:
+  let clExecCalls = 0;
+  let clNow = 1_700_050_000_000;
+  const ClFakeDate = class extends Date {
+    constructor(...args) { super(...(args.length ? args : [clNow])); }
+    static now() { return clNow; }
+  };
+  const clRoot = new DomNode("div");
+  const clAsstMsg = new DomNode("div", { "data-cds": "AssistantMessage" });
+  const clAsstMd = new DomNode("div", {}, "standard-markdown", "Example message: You are out of free messages until tomorrow at 1:30 AM");
+  clAsstMsg.appendChild(clAsstMd);
+  clRoot.appendChild(clAsstMsg);
+
+  const clComposerWrap = new DomNode("div", {}, "composer-shell");
+  const clTailwindBanner = new DomNode("div", {}, "text-xs text-text-300", "You are out of free messages until tomorrow at 1:30 AM");
+  const clEditor = new DomNode("div", { "data-testid": "chat-input", contenteditable: "true", role: "textbox" }, "ProseMirror");
+  const clSend = new DomNode("button", { "aria-label": "Send message" }, "send-btn");
+  clComposerWrap.appendChild(clTailwindBanner);
+  clComposerWrap.appendChild(clEditor);
+  clComposerWrap.appendChild(clSend);
+  clRoot.appendChild(clComposerWrap);
+
+  const origClMatches = DomNode.prototype._matchesSimple;
+  DomNode.prototype._matchesSimple = function(s) {
+    const tag = this.tagName.toLowerCase();
+    if (s === "div" || s === "p" || s === "span" || s === "section" || s === "aside" || s === "button" || s === "textarea" || s === "input") return tag === s;
+    if (s === "[data-testid='chat-input']") return this.attrs["data-testid"] === "chat-input";
+    if (s === "[contenteditable='true']") return this.attrs.contenteditable === "true";
+    if (s === "[contenteditable='true'][role='textbox']") return this.attrs.contenteditable === "true" && this.attrs.role === "textbox";
+    if (s === "button[aria-label*='Send message' i]") return tag === "button" && /send message/i.test(this.attrs["aria-label"] || "");
+    if (s === "[role='status']") return this.attrs.role === "status";
+    if (s === "[role='alert']") return this.attrs.role === "alert";
+    if (s === "[data-cds='AssistantMessage']") return this.attrs["data-cds"] === "AssistantMessage";
+    if (s === ".standard-markdown") return this.classList.contains("standard-markdown");
+    if (s === "[data-is-streaming='true']") return this.attrs["data-is-streaming"] === "true";
+    return origClMatches.call(this, s);
+  };
+
+  try {
+    let clFileAttachTouched = false;
+    const clFileInput = new DomNode("input", { type: "file", accept: "image/*" });
+    Object.defineProperty(clFileInput, "files", { set() { clFileAttachTouched = true; }, get() { return []; } });
+
+    const clSb = {
+      Element: DomNode,
+      Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+      File: function(parts, name, opts) { this.name = name; this.type = opts?.type || "image/png"; },
+      DataTransfer: function() { this.items = { add: () => {} }; this.files = []; },
+      ClipboardEvent: function(t, o) { this.type = t; Object.assign(this, o || {}); },
+      atob: (b64) => Buffer.from(b64, "base64").toString("binary"),
+      document: {
+        documentElement: new DomNode("html"),
+        body: clRoot,
+        createElement: (t) => new DomNode(t),
+        createTextNode: (t) => ({ nodeType: 3, textContent: t, nodeValue: t }),
+        createRange: () => ({ selectNodeContents: () => {}, setStartAfter: () => {}, setEnd: () => {}, collapse: () => {} }),
+        execCommand: () => { clExecCalls++; return true; },
+        querySelectorAll: (s) => clRoot.querySelectorAll(s),
+        querySelector: (s) => clRoot.querySelector(s),
+      },
+      getSelection: () => ({ removeAllRanges: () => {}, addRange: () => {} }),
+      InputEvent: function(t, o) { this.type = t; Object.assign(this, o || {}); },
+      Event: function(t, o) { this.type = t; Object.assign(this, o || {}); },
+      PointerEvent: function(t, o) { this.type = t; Object.assign(this, o || {}); },
+      MouseEvent: function(t, o) { this.type = t; Object.assign(this, o || {}); },
+      KeyboardEvent: function(t, o) { this.type = t; Object.assign(this, o || {}); },
+      getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1" }),
+      Date: ClFakeDate,
+      setTimeout: (fn) => { fn(); return 1; },
+      clearTimeout: () => {},
+      location: { href: "https://claude.ai/chat/c-limit-2", pathname: "/chat/c-limit-2" },
+      console: { log: () => {}, warn: () => {}, error: () => {} },
+    };
+    clSb.window = clSb;
+    clSb.globalThis = clSb;
+    vm.runInNewContext("(" + bg._installWsaDomUtilsFn.toString() + ")()", clSb);
+    vm.runInNewContext("(" + bg._claudeInstallPageRuntimeFn.toString() + ")()", clSb);
+    const clRt = clSb.__wsaClaudeRuntime;
+    assert.strictEqual(clRt.rev, 9, "__wsaClaudeRuntime rev must be 9");
+
+    // 1) 26KB prompt in editor skips execCommand AND readErrorBanner still finds plain Tailwind limit div (ignoring AssistantMessage)
+    const prompt26k = Array.from({ length: 500 }, (_, i) => `Line ${i}: ` + "Z".repeat(44)).join("\n");
+    clRt.setPromptText(clEditor, prompt26k);
+    assert.strictEqual(clExecCalls, 0, "Long 26KB prompt on Claude must skip slow execCommand('insertText')");
+    const b1 = clRt.readErrorBanner();
+    assert.ok(b1.includes("You are out of free messages until tomorrow at 1:30 AM"), "Must detect plain Tailwind limit div: " + b1);
+    assert.ok(!b1.includes("Example message:"), "Must ignore identical text inside AssistantMessage");
+
+    // 2) Banner inside an outer [role='status'] wrapper containing BOTH the banner and 26KB editor must NOT be dropped at 1500 chars
+    clComposerWrap.setAttribute("role", "status");
+    clComposerWrap.children = clComposerWrap.children.filter(c => c !== clTailwindBanner);
+    const statusStrip = new DomNode("div", {}, "strip", "You are out of free messages until tomorrow at 1:30 AM");
+    clComposerWrap.children.unshift(statusStrip);
+    clComposerWrap.childNodes = [...clComposerWrap.children];
+    const bWrap = clRt.readErrorBanner();
+    assert.ok(bWrap.includes("You are out of free messages until tomorrow at 1:30 AM"), "Wrapper containing 26KB editor must extract limit excluding editor: " + bWrap);
+    assert.ok(!bWrap.includes("ZZZZZ"), "Extracted banner must NOT contain 26KB editor contents");
+
+    // 3) _claudeStartTurnFn must abort BEFORE uploading images or pasting when limit banner is already present (even with visible editor)
+    clComposerWrap.appendChild(clFileInput);
+    const clImg = [{ filename: "sheet.png", data: Buffer.from("pngdata").toString("base64"), mime_type: "image/png" }];
+    const preLimitStart = await vm.runInNewContext("(" + bg._claudeStartTurnFn.toString() + ")('cl-lim-pre', 'Inspect sheet', " + JSON.stringify(clImg) + ")", clSb);
+    assert.strictEqual(preLimitStart.ok, false);
+    assert.ok(preLimitStart.error.startsWith("[LIMIT_REACHED] Claude:"), "Must abort immediately before image upload: " + preLimitStart.error);
+    assert.strictEqual(clFileAttachTouched, false, "Must NOT attempt image upload when limit banner already visible");
+
+    // 4) Dynamic limit banner appearing upon disabled-Send wait/submit with 26KB prompt aborts in _claudeStartTurnFn
+    statusStrip._text = "";
+    statusStrip.textContent = "";
+    clEditor.textContent = "";
+    clSend.disabled = true;
+    const origFindSend = clRt.findSendButton;
+    let dynamicChecks = 0;
+    clRt.findSendButton = () => {
+      dynamicChecks++;
+      if (dynamicChecks === 2) {
+        statusStrip.textContent = "You are out of free messages until tomorrow at 1:30 AM";
+      }
+      return null;
+    };
+    const midLimitStart = await vm.runInNewContext("(" + bg._claudeStartTurnFn.toString() + ")('cl-lim-mid', " + JSON.stringify(prompt26k) + ", [])", clSb);
+    clRt.findSendButton = origFindSend;
+    assert.strictEqual(midLimitStart.ok, false);
+    assert.ok(midLimitStart.error.startsWith("[LIMIT_REACHED] Claude:"), "Disabled-send mid-wait must catch newly surfaced banner: " + midLimitStart.error);
+
+    // 5) _claudePollTurnFn catches limit even when data-is-streaming='true' is stuck AND triggers stuckUnsentStall on disabled send
+    statusStrip.textContent = "You are out of free messages until tomorrow at 1:30 AM";
+    clEditor.textContent = prompt26k;
+    const stuckStreamNode = new DomNode("div", { "data-is-streaming": "true" });
+    clRoot.appendChild(stuckStreamNode);
+    clRt.turns["cl-poll-lim"] = {
+      startedAt: clNow, lastChangeAt: clNow, lastRetryAt: clNow,
+      lastText: "", lastThinking: "", prompt: prompt26k,
+      submitRetries: 0, beforeTurnCount: 1, beforeLastText: "", beforeLastThinking: "",
+      beforeBanner: "", beforeSafeguardCount: 0, sawActivity: false, sawStop: false,
+      sawEditorCleared: false, modelBadge: "Sonnet 5.5 High",
+    };
+    const pollLim = vm.runInNewContext("(" + bg._claudePollTurnFn.toString() + ")('cl-poll-lim')", clSb);
+    assert.strictEqual(pollLim.done, false);
+    assert.ok(pollLim.error.startsWith("[LIMIT_REACHED] Claude:"), "Must detect banner despite stale streaming attribute when !lastText: " + pollLim.error);
+
+    // Clear banner & streaming, keep disabled Send -> 3 noSendBtnChecks over 14s must trip stuckUnsentStall (no 360s hang)
+    stuckStreamNode.attrs["data-is-streaming"] = "false";
+    statusStrip.textContent = "";
+    clRt.turns["cl-poll-nobtn"] = {
+      startedAt: clNow, lastChangeAt: clNow, lastRetryAt: clNow,
+      lastText: "", lastThinking: "", prompt: prompt26k,
+      submitRetries: 0, beforeTurnCount: 1, beforeLastText: "", beforeLastThinking: "",
+      beforeBanner: "", beforeSafeguardCount: 0, sawActivity: false, sawStop: false,
+      sawEditorCleared: false, modelBadge: "Sonnet 5.5 High",
+    };
+    clNow += 2000;
+    vm.runInNewContext("(" + bg._claudePollTurnFn.toString() + ")('cl-poll-nobtn')", clSb);
+    clNow += 2000;
+    vm.runInNewContext("(" + bg._claudePollTurnFn.toString() + ")('cl-poll-nobtn')", clSb);
+    assert.strictEqual(clRt.turns["cl-poll-nobtn"].noSendBtnChecks, 2);
+    clNow += 11000; // >14s elapsed
+    const pollStall = vm.runInNewContext("(" + bg._claudePollTurnFn.toString() + ")('cl-poll-nobtn')", clSb);
+    assert.strictEqual(pollStall.done, false);
+    assert.ok(pollStall.error.includes("prompt remained unsubmitted"), "Disabled send button must trip stuckUnsentStall cleanly at 14s: " + pollStall.error);
+
+    console.log("   [PASS] Claude 2nd-account 26KB limit detection, disabled-send & stale-stream guards passed.");
+  } finally {
+    DomNode.prototype._matchesSimple = origClMatches;
+  }
+
   console.log("\nALL GEMINI ACCOUNT SWITCHING & STREAM GUARD TESTS PASSED!");
 })().catch((err) => {
   console.error(err);

@@ -574,3 +574,119 @@ def test_run_turn_preserves_singleagent_and_multiagent_after_concept_approval(tm
     assert orch_seen["index"] == 0
     assert len(orch_seen["concepts"]) == 1
     assert "USER-APPROVED VISUAL UI CONCEPT" in orch_seen["prompt"]
+
+
+def test_multi_round_turn_transfers_concept_image_once_and_skips_reprompt_when_locked(tmp_path: Path):
+    """Round 0 attaches concept image once; Round 1 continuation on the returned chat_url must NOT re-attach."""
+    from wsa_agent.task_skills import SkillAppointment
+
+    # 1. Canonical category "3D, UI & Cinematic Craft" triggers is_frontend_visual_prompt
+    appt = SkillAppointment(
+        skills=("design-craft",),
+        categories=("3D, UI & Cinematic Craft",),
+        matched_cues=("ui",),
+        is_website_build=False,
+    )
+    assert is_frontend_visual_prompt("Update hero lighting", appointment=appt) is True
+
+    # 2. Rejected [n] draft images are deleted from disk; approved image survives; auto skips re-prompting next turn
+    png_url = _make_png_data_url()
+    s_gate = SessionState(project_root=tmp_path, selected_model="claude")
+    s_gate.providers_info = {"chatgpt": {"has_tab": True}, "claude": {"has_tab": True}}
+
+    class _LoopGenClient:
+        api_base = "http://127.0.0.1:8081"
+        api_key = ""
+
+        def __init__(self):
+            self.calls = 0
+
+        def get_health(self):
+            return {"dom_relay_active": True, "active_providers": s_gate.providers_info}
+
+        def stream(self, **kwargs):
+            self.calls += 1
+            return {
+                "content": f"Draft #{self.calls}",
+                "generated_images": [{"data_url": png_url, "alt": "Concept"}],
+            }
+
+    answers = iter(["y", "n", "Make background darker obsidian", "y"])
+    gate_client = _LoopGenClient()
+    gate_res = maybe_run_visual_concept_gate(
+        "Build a modern telemetry dashboard UI",
+        s_gate,
+        gate_client,
+        input_fn=lambda _p: next(answers),
+    )
+    assert gate_res["approved"] is True
+    concepts_dir = tmp_path / ".wsa_concepts"
+    remaining_files = list(concepts_dir.glob("*"))
+    assert len(remaining_files) == 1  # Rejected draft was deleted from .wsa_concepts/
+
+    # Subsequent UI turn in auto mode must NOT re-prompt when concepts are already approved
+    second_gate = maybe_run_visual_concept_gate(
+        "Adjust the dashboard sidebar spacing",
+        s_gate,
+        gate_client,
+        input_fn=lambda _p: (_ for _ in ()).throw(AssertionError("Should not re-prompt once approved in auto mode")),
+    )
+    assert second_gate["skipped"] is True
+
+    # 3. Multi-round tool loop on the SAME fresh thread attaches concept image on Round 0 ONLY
+    s_loop = SessionState(project_root=tmp_path, selected_model="gemini")
+    s_loop.approved_design_concepts = list(s_gate.approved_design_concepts)
+    (tmp_path / "app.py").write_text("x = 1\n", encoding="utf-8")
+
+    loop_streams: List[Dict[str, Any]] = []
+
+    class _MultiRoundClient:
+        api_base = "http://127.0.0.1:8081"
+        api_key = ""
+
+        def get_health(self):
+            return {"dom_relay_active": True}
+
+        def stream(self, **kwargs):
+            loop_streams.append(kwargs)
+            chat_url = "https://gemini.google.com/u/4/app/fresh-thread-999"
+            if len(loop_streams) == 1:
+                return {
+                    "content": "Inspecting workspace first.",
+                    "tool_calls": [{
+                        "id": "rf1",
+                        "type": "function",
+                        "function": {"name": "read_file", "arguments": json.dumps({"path": "app.py"})},
+                    }],
+                    "upstream_model": {"chat_url": chat_url},
+                }
+            return {
+                "content": "Finished building.",
+                "tool_calls": [],
+                "upstream_model": {"chat_url": chat_url},
+            }
+
+    from wsa_agent import tools as tools_mod
+    orig_root = tools_mod.get_project_root()
+    tools_mod.set_project_root(tmp_path)
+    try:
+        out = execute_agent_loop(
+            "Continue building the dashboard",
+            s_loop,
+            _MultiRoundClient(),
+            enforce_verify_gate=False,
+            quiet_ui=True,
+        )
+    finally:
+        tools_mod.set_project_root(orig_root)
+
+    assert out["final_text"] == "Finished building."
+    assert len(loop_streams) == 2
+    r0_user = [m for m in loop_streams[0]["messages"] if m.get("role") == "user"][-1]
+    r1_user = [m for m in loop_streams[1]["messages"] if m.get("role") == "user"][-1]
+    assert isinstance(r0_user["content"], list)
+    assert any(p.get("type") == "image_url" for p in r0_user["content"])
+    if isinstance(r1_user["content"], list):
+        assert not [p for p in r1_user["content"] if p.get("type") == "image_url"]
+    elif isinstance(r1_user["content"], str):
+        assert "[APPROVED VISUAL DESIGN TRANSFER" not in r1_user["content"]

@@ -431,6 +431,8 @@ class SessionState:
             return False
         prev_model = self.selected_model
         self.selected_model = canonical
+        if prev_model and prev_model != canonical and hasattr(self, "loaded_skills") and isinstance(self.loaded_skills, set):
+            self.loaded_skills.clear()
         self.active_site = PROVIDER_SITES.get(canonical, "gemini.google.com")
         p_info = self.providers_info.get(canonical) if isinstance(self.providers_info, dict) else None
         if isinstance(p_info, dict):
@@ -523,6 +525,8 @@ class SessionState:
             self.chat_urls.clear()
             if hasattr(self, "_concept_synced_keys") and isinstance(self._concept_synced_keys, set):
                 self._concept_synced_keys.clear()
+            if hasattr(self, "loaded_skills") and isinstance(self.loaded_skills, set):
+                self.loaded_skills.clear()
             if clear_roles:
                 self.role_threads.clear()
             return removed
@@ -531,6 +535,9 @@ class SessionState:
             for p in providers
             if str(p or "").strip()
         }
+        cur_active = normalize_web_model(self.selected_model) or str(self.selected_model or "").strip().lower()
+        if cur_active in targets and hasattr(self, "loaded_skills") and isinstance(self.loaded_skills, set):
+            self.loaded_skills.clear()
         for pk in targets:
             if hasattr(self, "_concept_synced_keys") and isinstance(self._concept_synced_keys, set):
                 for sk in [k for k in list(self._concept_synced_keys) if k == pk or k.startswith(f"{pk}:")]:

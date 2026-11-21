@@ -386,3 +386,179 @@ def test_read_first_skills_and_tool_schema_stay_under_all_5_web_budgets(provider
     )
     assert "read_skill(" in rendered
     assert "[WSA Mandatory Skills — Read First]" in rendered
+
+
+def test_canonical_security_guardrails_satisfies_security_gate_and_stage_filtering(tmp_path):
+    """Canonical `security-guardrails` must satisfy the website security gate and stage skill filtering."""
+    orig_root = tools.get_project_root()
+    tools.set_project_root(tmp_path)
+    try:
+        state = SessionState(project_root=tmp_path, team_mode="off", permission_mode="auto")
+        captured_prompts: list[str] = []
+        seq = [
+            {
+                "content": "Reading security skill and writing hardened page.",
+                "tool_calls": [
+                    {
+                        "id": "sk1",
+                        "type": "function",
+                        "function": {"name": "read_skill", "arguments": json.dumps({"name": "security-guardrails"})},
+                    },
+                    {
+                        "id": "w1",
+                        "type": "function",
+                        "function": {"name": "write_file", "arguments": json.dumps({"path": "index.html", "content": "<h1>Safe</h1>"})},
+                    },
+                    {
+                        "id": "v1",
+                        "type": "function",
+                        "function": {"name": "visual_inspect", "arguments": json.dumps({"target": "index.html"})},
+                    },
+                ],
+            },
+            {"content": "Built and verified cleanly.", "tool_calls": []},
+        ]
+
+        class _Client:
+            def stream(self, *, messages, **kwargs):
+                captured_prompts.append(str(messages[-1].get("content", "")))
+                return seq.pop(0)
+
+        with patch.object(state, "auto_checkpoint"), \
+             patch("wsa_agent.tools._visual_inspect", return_value="[OK] Captured\nVisual checks: pass"):
+            res = agent.execute_agent_loop("Build a landing page website", state, _Client(), quiet_ui=True)
+
+        assert res["ok"] is True
+        assert "security-guardrails" in res["skills_read"]
+        assert not any("[Website Security Fixing Gate]" in p for p in captured_prompts)
+    finally:
+        tools.set_project_root(orig_root)
+
+    appt = task_skills.analyze_prompt_skills("Build an interactive 3D website with FastAPI docs")
+    assert set(appt.skills) >= {"design-craft", "engineering-workflow"}
+    assert subagents._select_stage_skills("explorer", [], appt) == ("design-craft", "engineering-workflow", "context-docs")
+    backend_skills = subagents._select_stage_skills("coder", ["api/server.py"], appt)
+    assert "engineering-workflow" in backend_skills and "design-craft" not in backend_skills
+    assert subagents._select_stage_skills("coder", ["src/shaders/sun.ts", "src/hud.css"], appt)[0] == "design-craft"
+    assert subagents._select_stage_skills("verifier", [], appt)[0] in ("engineering-workflow", "design-craft")
+    assert subagents._select_stage_skills("security", [], appt) == ("security-guardrails",)
+
+
+def test_mandatory_read_relevant_skills_enforcement_across_prompts_and_skips(tmp_path):
+    """Web agents must be explicitly mandated to read relevant skills first and reminded if skipped."""
+    assert "READ RELEVANT SKILLS FIRST (MANDATORY)" in prompts.SYSTEM_PROMPT
+    assert "Never skip reading relevant skills." in prompts.SYSTEM_PROMPT
+    assert len(prompts.CLAUDE_SYSTEM_PROMPT) < 3000
+    assert "ALWAYS call `read_skill(name=\"...\")` as your mandatory first step" in prompts.CLAUDE_SYSTEM_PROMPT
+
+    for role_name in ("explorer", "architect", "coder", "verifier", "security"):
+        assert "read_skill" in subagents.ROLE_SYSTEM_PROMPTS[role_name]
+        assert "read_skill" in subagents.CLAUDE_STAGE_DIRECTIVES[role_name]
+
+    appt = task_skills.analyze_prompt_skills("Build a modern analytics dashboard UI")
+    directive = task_skills.skill_read_directive(appt)
+    assert "[WSA Mandatory Skills — Read First]" in directive
+    assert "MANDATORY FIRST ACTION — MUST READ RELEVANT SKILLS FIRST" in directive
+
+    # Model switch & fresh-chat reset must clear stale loaded_skills
+    s_switch = SessionState(project_root=tmp_path, selected_model="claude")
+    s_switch.loaded_skills.add("design-craft")
+    s_switch.set_model("gemini")
+    assert s_switch.loaded_skills == set()
+
+    s_switch.loaded_skills.add("design-craft")
+    s_switch.clear_provider_chats(["gemini"])
+    assert s_switch.loaded_skills == set()
+
+    orig_root = tools.get_project_root()
+    tools.set_project_root(tmp_path)
+    try:
+        # Fresh chat still enforces reading relevant skills and injects active reminder if agent skips read_skill on Round 0
+        s_skip = SessionState(project_root=tmp_path, selected_model="gemini", team_mode="off", permission_mode="auto")
+        s_skip.loaded_skills.add("design-craft")  # Stale prior-session state with empty active_chat_url
+        round_prompts: list[str] = []
+        tool_results_seen: list[str] = []
+        seq = [
+            {
+                "content": "Listing directory instead of reading skills.",
+                "tool_calls": [{
+                    "id": "ld1",
+                    "type": "function",
+                    "function": {"name": "list_dir", "arguments": json.dumps({"path": "."})},
+                }],
+            },
+            {
+                "content": "Now reading appointed skills.",
+                "tool_calls": [{
+                    "id": "sk1",
+                    "type": "function",
+                    "function": {"name": "read_skill", "arguments": json.dumps({"name": "design-craft,engineering-workflow"})},
+                }],
+            },
+            {"content": "Finished reading skills.", "tool_calls": []},
+        ]
+
+        class _SkipClient:
+            def stream(self, *, messages, **kwargs):
+                round_prompts.append(str(messages[-1].get("content", "")))
+                tmsgs = [str(m.get("content", "")) for m in messages if m.get("role") == "tool"]
+                tool_results_seen.extend(tmsgs)
+                return seq.pop(0)
+
+        with patch.object(s_skip, "auto_checkpoint"):
+            res = agent.execute_agent_loop("Build a modern analytics dashboard UI", s_skip, _SkipClient(), quiet_ui=True)
+        assert res["ok"] is True
+        assert "MANDATORY FIRST ACTION" in round_prompts[0]
+        assert any("[MANDATORY SKILL REQUIREMENT]" in t and 'read_skill(name="design-craft' in t for t in tool_results_seen)
+
+        # If agent calls read_skill immediately on Round 0, no warning reminder is appended
+        s_ok = SessionState(project_root=tmp_path, selected_model="gemini", team_mode="off", permission_mode="auto")
+        ok_tool_msgs: list[str] = []
+        seq_ok = [
+            {
+                "content": "Reading skills first.",
+                "tool_calls": [{
+                    "id": "sk_ok",
+                    "type": "function",
+                    "function": {"name": "read_skill", "arguments": json.dumps({"name": "design-craft,engineering-workflow"})},
+                }],
+            },
+            {"content": "All set.", "tool_calls": []},
+        ]
+
+        class _OkClient:
+            def stream(self, *, messages, **kwargs):
+                ok_tool_msgs.extend(str(m.get("content", "")) for m in messages if m.get("role") == "tool")
+                return seq_ok.pop(0)
+
+        with patch.object(s_ok, "auto_checkpoint"):
+            res_ok = agent.execute_agent_loop("Build a modern analytics dashboard UI", s_ok, _OkClient(), quiet_ui=True)
+        assert res_ok["ok"] is True
+        assert not any("[MANDATORY SKILL REQUIREMENT]" in t for t in ok_tool_msgs)
+    finally:
+        tools.set_project_root(orig_root)
+
+    # Orchestrator _run_stage prepends skill directive before task prompt and passes skill_appointment to _run_role_agent
+    s_orch = SessionState(project_root=tmp_path, selected_model="claude")
+    role_calls: list[dict] = []
+
+    def _fake_worker(**kwargs):
+        role_calls.append(kwargs)
+        r = kwargs["role"]
+        if r == "architect":
+            return {"ok": True, "final_text": json.dumps([{"id": "t1", "title": "UI", "owned_files": ["index.html"]}])}
+        if r == "coder":
+            return {"ok": True, "written_files": ["index.html"], "skills_read": ["design-craft"]}
+        if r == "verifier":
+            return {"ok": True, "final_text": '{"verdict":"pass","checks":["ok"],"failures":[]}', "verification_evidence": [{"ok": True}]}
+        return {"ok": True, "skills_read": ["design-craft"]}
+
+    with patch.object(subagents, "_run_role_agent", side_effect=_fake_worker), \
+         patch.object(subagents, "_discover_live_relays", return_value=[]), \
+         patch.object(s_orch, "auto_checkpoint"):
+        subagents.run_orchestrated_turn("Build a sleek portfolio website", s_orch, Mock())
+
+    assert role_calls
+    exp_call = next(c for c in role_calls if c["role"] == "explorer")
+    assert exp_call["prompt"].lstrip().startswith("[WSA Mandatory Skills — Read First]")
+    assert isinstance(exp_call.get("skill_appointment"), task_skills.SkillAppointment)

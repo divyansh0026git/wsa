@@ -511,6 +511,9 @@ def _build_bottom_toolbar(state: SessionState) -> str:
         if q:
             q_short = "→".join(x[:3] if len(x) > 6 else x for x in q)
             model_label = f"{model_label} · multi[{q_short}]"
+    tm_val = str(getattr(state, "team_mode", "auto") or "auto").lower()
+    if tm_val in ("off", "on"):
+        model_label = f"{model_label} · team:{tm_val}"
     # Keep permissions in their own corner; never trade account/model data for
     # fitting a single status line. Rich's cell sizing handles wide characters.
     from rich.cells import cell_len
@@ -611,6 +614,8 @@ def _try_resume(state: SessionState) -> bool:
             R.print_success(
                 f"Resumed {escape(latest['name'])} ({len(state.messages)} messages, {state.turn_count} turns)"
             )
+            if str(getattr(state, "team_mode", "auto") or "auto").lower() == "off":
+                R.print_warn("Orchestrator (/team) is OFF in this resumed session — run /team auto (or /team on) to re-enable.")
             return True
     except (EOFError, KeyboardInterrupt):
         R.console.print()
@@ -851,6 +856,8 @@ Examples:
                 else:
                     tid = "new"
                 R.print_success(f"Resumed workspace session ({state.turn_count} turns, thread={tid})")
+                if str(getattr(state, "team_mode", "auto") or "auto").lower() == "off":
+                    R.print_warn("Orchestrator (/team) is OFF in this resumed session — run /team auto (or /team on) to re-enable.")
             except Exception as e:
                 R.print_warn(f"Could not resume saved session: {e}")
 

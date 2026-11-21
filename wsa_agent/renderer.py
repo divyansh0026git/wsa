@@ -2388,7 +2388,7 @@ def print_skill_appointment(appointment) -> None:
                 skill_text += f"  (web-agent judged: {', '.join(extra_ai)})"
         rows.append(("Read first", skill_text, Theme.PRIMARY))
     if requires_sec:
-        sec_str = ", ".join(sec_skills or ("security-audit", "semgrep-guardrails"))
+        sec_str = ", ".join(sec_skills or ("security-guardrails",))
         rows.append(("Security pass", f"{sec_str} (auto-enforced after website build)", Theme.WARN))
 
     for idx, (lbl, val, style) in enumerate(rows):

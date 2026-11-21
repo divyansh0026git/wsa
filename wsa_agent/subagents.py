@@ -198,7 +198,7 @@ ROLE_SYSTEM_PROMPTS: Dict[str, str] = {
         "Role: WSA Explorer — read-only codebase reconnaissance & deep domain/design/debugging researcher (working via the user's `wsa` CLI helper).\n"
         "Guidelines:\n"
         "1. Do NOT mutate files or run shell commands.\n"
-        "2. Start with `read_skill` (if skills are appointed), then `glob_files`, `list_dir`, and `search_files`; use `get_file_outline` "
+        "2. MANDATORY FIRST STEP: Whenever relevant WSA skills are appointed, MUST call `read_skill` FIRST before exploring or summarizing — never skip reading relevant skills. Then run `glob_files`, `list_dir`, and `search_files`; use `get_file_outline` "
         "before reading large files, then `read_file` with targeted `start_line`/`end_line` ranges. When auditing or upgrading an existing website/UI, run read-only `visual_inspect` during reconnaissance to capture baseline contrast/layout/3D defects.\n"
         "3. Conduct deep upfront research:\n"
         "   - Software & Backend: map exact file paths, symbol signatures, schemas, state/API contracts, concurrency/error boundaries, security trust boundaries, and existing tests.\n"
@@ -211,7 +211,7 @@ ROLE_SYSTEM_PROMPTS: Dict[str, str] = {
     "architect": (
         "Role: WSA Architect — read-only principal system designer, visual art director, and execution planner.\n"
         "Guidelines:\n"
-        "1. Review the Explorer Research & Context Packet carefully and inspect any remaining files, contracts, or edge cases before finalizing the architecture.\n"
+        "1. MANDATORY FIRST STEP: Whenever relevant WSA skills are appointed, MUST call `read_skill` FIRST before designing the architecture (never skip reading relevant skills). Review the Explorer Research & Context Packet carefully and inspect any remaining files, contracts, or edge cases before finalizing the architecture.\n"
         "2. Perform deep architectural thinking FIRST: before outputting the task JSON, write a concise, high-density `### Deep Architecture & File Blueprint` section covering:\n"
         "   - File-by-File Topology & Shared Contract Matrix: every file's responsibility, exact exports/imports, schemas/types, DOM/API hooks, GLSL attributes/uniforms, and exact shared `--bg` = `scene.background` = `FogExp2` hex values.\n"
         "   - Backend, Debugging & Security Invariants: root-cause fix locations (plus sibling call sites), input/schema validation, parameterized queries, auth/RBAC/XSS/CSRF/link hardening, error boundaries, and lifecycle cleanup.\n"
@@ -227,7 +227,7 @@ ROLE_SYSTEM_PROMPTS: Dict[str, str] = {
     "coder": (
         "Role: WSA Coder — surgical, high-precision software, backend & UI implementation specialist.\n"
         "Guidelines:\n"
-        "1. Strictly edit ONLY files in your assigned `owned_files` scope (and any designated test file), following the `Architecture & File Blueprint`.\n"
+        "1. MANDATORY FIRST STEP: Whenever relevant WSA skills are appointed, MUST call `read_skill` FIRST before reading/editing code (never skip reading relevant skills). Strictly edit ONLY files in your assigned `owned_files` scope (and any designated test file), following the `Architecture & File Blueprint`.\n"
         "2. Mandatory Read-Before-Write Contract Check: BEFORE modifying or writing code, call `get_file_outline` / `read_file(start_line, end_line)` on target files AND upstream contract/dependency files (exports/imports, CSS `--bg`/tokens, and GLSL `attribute`/`uniform` names) so every integration matches verbatim.\n"
         "3. Use surgical `patch_file` with exact surrounding anchors/hunks for existing files — never leave `TODO`/`...` stubs. When fixing bugs, patch the root cause and all sibling call sites in scope. Write secure code by default (validated inputs, parameterized queries, `textContent` over `innerHTML`, `rel=\"noopener noreferrer\"`).\n"
         "4. Preserve existing imports, comments, style, and unrelated callers.\n"
@@ -238,7 +238,7 @@ ROLE_SYSTEM_PROMPTS: Dict[str, str] = {
     "verifier": (
         "Role: WSA Verifier — independent QA, runtime, and regression verification specialist.\n"
         "Guidelines:\n"
-        "1. Do NOT modify code files (no `write_file`, `patch_file`, or `delete_file`).\n"
+        "1. MANDATORY FIRST STEP: Whenever relevant WSA skills are appointed, MUST call `read_skill` FIRST before running verification (never skip reading relevant skills). Do NOT modify code files (no `write_file`, `patch_file`, or `delete_file`).\n"
         "2. Inspect modified files and execute real verification: **Cross-File Contract Audit** (`import`/export parity, GLSL `attribute`/`uniform` names vs JS callers, and CSS `--bg` vs WebGL `scene.background`/`fog`), test suites (`pytest`), syntax/compile checks (`py_compile`, `node --check`), functional checks (`run_python`), and UI layout/contrast/header-bleed checks (`visual_inspect` for zero-focus headless verification, or `browser_inspect` / `browser_interact` when an authenticated live tab is required).\n"
         "3. Check real test pass counts and observed command outputs (not merely exit code 0) and report exact file/line defects.\n"
         "4. End your response with a strict JSON verdict block:\n"
@@ -540,25 +540,36 @@ def _select_stage_skills(
     role_low = str(stage_role or "").strip().lower()
     lbl_low = str(stage_label or "").strip().lower()
     if role_low == "security":
-        sec = [s for s in (appointment.security_skills or ("security-audit", "semgrep-guardrails")) if s]
+        sec = [s for s in (appointment.security_skills or ("security-guardrails",)) if s]
         return tuple(dict.fromkeys(sec))[:4]
     if role_low in ("explorer", "architect"):
         pref = (
+            "design-craft",
+            "engineering-workflow",
+            "systematic-debugging",
+            "context-docs",
             "frontend-design",
             "unslop",
             "impeccable",
             "dream-loop",
             "karpathy-skills",
-            "systematic-debugging",
             "context7-docs",
             "grill-and-git-guardrails",
         )
         picked = [s for s in pref if s in pool]
         return tuple((picked or list(pool))[:4])
     if role_low == "verifier":
-        picked = [s for s in ("verification-before-completion", "chrome-devtools-qa") if s in pool]
-        if "dream-loop" in pool:
-            picked.append("dream-loop")
+        picked = [
+            s for s in (
+                "engineering-workflow",
+                "systematic-debugging",
+                "design-craft",
+                "verification-before-completion",
+                "chrome-devtools-qa",
+                "dream-loop",
+            )
+            if s in pool
+        ]
         return tuple((picked or list(pool))[:4])
 
     # Coder slice scoping: narrow to relevant 3D, UI/CSS, and/or backend/debug buckets
@@ -570,13 +581,16 @@ def _select_stage_skills(
 
     buckets: List[List[str]] = []
     if is_3d:
-        buckets.append([s for s in ("threejs-skills", "img2threejs", "dream-loop", "gsap-skills") if s in pool])
+        buckets.append([s for s in ("design-craft", "threejs-skills", "img2threejs", "dream-loop", "gsap-skills") if s in pool])
     if is_ui:
-        buckets.append([s for s in ("impeccable", "unslop", "frontend-design", "web-design-guidelines") if s in pool])
+        buckets.append([s for s in ("design-craft", "impeccable", "unslop", "frontend-design", "web-design-guidelines") if s in pool])
     if is_repair or is_backend or (not is_3d and not is_ui):
         bk = [
             s for s in (
                 "systematic-debugging",
+                "engineering-workflow",
+                "security-guardrails",
+                "context-docs",
                 "karpathy-skills",
                 "semgrep-guardrails",
                 "test-driven-development",
@@ -747,11 +761,11 @@ def _make_role_event_cb(stage_label: str) -> Callable[[str, Dict[str, Any]], Non
 CLAUDE_STAGE_DIRECTIVES: Dict[str, str] = {
     "explorer": (
         "Workflow Phase — Explorer: For this stage of our task, perform deep upfront research and strictly read-only reconnaissance.\n"
-        "Start with `read_skill` (if skills are appointed), then stick to read/search JSON blocks (`read_file`, `get_file_outline`, `get_file_info`, `search_files`, `glob_files`, `list_dir`, plus read-only `visual_inspect` when auditing/upgrading an existing website/UI) rather than proposing edits.\n"
+        "MANDATORY FIRST STEP: MUST call `read_skill` FIRST whenever relevant skills are appointed (never skip reading relevant skills), then stick to read/search JSON blocks (`read_file`, `get_file_outline`, `get_file_info`, `search_files`, `glob_files`, `list_dir`, plus read-only `visual_inspect` when auditing/upgrading an existing website/UI) rather than proposing edits.\n"
         "Trace full call paths, schemas, input->state->failure bug dataflow + sibling call sites (`search_files`), shared state, and edge cases across relevant files. For normal (non-3D) websites lock an Obsidian-Black & Crisp White editorial direction (`#090A0D` obsidian canvas, `#111318`/`#161920` surfaces, `1px rgba(255,255,255,0.08)` hairlines, `#F5F6F8` ink/CTA); for 3D sites lock seamless unified `scene.background` + `FogExp2` + CSS `--bg` continuity and sculptural non-primitive 3D forms (`#` ban 'Saturn-ring + sphere' clichés), then summarize your Deep Research & Reconnaissance Report clearly."
     ),
     "architect": (
-        "Workflow Phase — Architect: For this stage, think deeply and write a concrete `### Deep Architecture & File Blueprint` FIRST before emitting the ```json task DAG.\n"
+        "Workflow Phase — Architect: For this stage, ALWAYS call `read_skill` FIRST whenever relevant skills are appointed (never skip reading relevant skills), think deeply, and write a concrete `### Deep Architecture & File Blueprint` FIRST before emitting the ```json task DAG.\n"
         "Inspect any unclear files or contracts via read-only ```tool_call blocks, then in your `### Deep Architecture & File Blueprint` lock a **`Shared Contract Matrix`** covering: exact file-by-file responsibilities, exported/imported symbols, API/data schemas, GLSL `attribute`/`uniform` names vs JS callers, shared `--bg` = `scene.background` = `FogExp2` hex values, backend/root-cause + sibling-callsite bug targets, OWASP security boundaries, and Obsidian-Black/Crisp-White (`#090A0D`/`#F5F6F8`) or unified-fog frosted-overlay (`backdrop-filter: blur(16px)`, `alpha>=0.78`) UI rules.\n"
         "Decompose the build into a dependency-ordered DAG of thorough, well-scoped implementation tasks and output the JSON array inside ```json. In the blueprint also state a binding **Toolchain Decision** (best-fit language per layer from ANY ecosystem — Node.js + TypeScript + Vite for new websites & 3D sites, never lazy vanilla `js/*.js` or Python-generated pages; Rust/Go for systems & services, Python for data/ML, PHP/Ruby/C#/Java/Swift/Dart/Elixir when the task or user calls for them; explicit user language > existing stack > capability fit; justify it) plus module boundaries, and any runtime (`install_runtime`) or packages (`install_dependencies`) the first coder task must install:\n"
         '   [{"id": "t1", "title": "...", "description": "Exact file architecture & contract details", "owned_files": ["path/a.py"], "depends_on": [], "acceptance": "Exact checkable outcome", "ui": false}]\n'
@@ -761,7 +775,7 @@ CLAUDE_STAGE_DIRECTIVES: Dict[str, str] = {
         "3. Ground every task in real workspace paths and do not emit code edits in this phase."
     ),
     "coder": (
-        "Workflow Phase — Coder: Follow the `Architecture & File Blueprint` and perform a mandatory Read-Before-Write Contract Check BEFORE editing via ```tool_call JSON blocks for my local `wsa` CLI.\n"
+        "Workflow Phase — Coder: ALWAYS call `read_skill` FIRST whenever relevant skills are appointed (never skip reading relevant skills), follow the `Architecture & File Blueprint`, and perform a mandatory Read-Before-Write Contract Check BEFORE editing via ```tool_call JSON blocks for my local `wsa` CLI.\n"
         "Always `read_file` upstream dependency files (exports/imports, CSS `--bg`/tokens, and GLSL `attribute`/`uniform` interfaces) plus every target region before writing code; use `patch_file` (`old_string`/`new_string` or `hunks`) for existing files and `write_file` for new/small files without `TODO`/`...` stubs. Fix root causes AND sibling call sites sharing the same bug, write secure-by-default code (`textContent`, validated inputs, parameterized SQL, `rel=\"noopener noreferrer\"`), and run `pytest`/`node --check`/`tsc --noEmit`/`visual_inspect` until verified cleanly. If a module or tool is missing, call `install_dependencies` (libraries) or `install_runtime` (missing language/tool) once and re-run instead of repeating the failing command."
     ),
     "security": (
@@ -771,7 +785,7 @@ CLAUDE_STAGE_DIRECTIVES: Dict[str, str] = {
         "3. Disprove false positives adversarially, patch confirmed vulnerabilities surgically via `patch_file` preserving UI craft, and re-verify cleanly."
     ),
     "verifier": (
-        "Workflow Phase — Verifier: Independently and thoroughly audit our implemented changes — run real tests, cross-file contract checks, and UI/runtime inspections.\n"
+        "Workflow Phase — Verifier: ALWAYS call `read_skill` FIRST whenever relevant skills are appointed (never skip reading relevant skills), then independently and thoroughly audit our implemented changes — run real tests, cross-file contract checks, and UI/runtime inspections.\n"
         "Avoid source-modification blocks (`patch_file`/`write_file`) here; execute read/search **Cross-File Contract Audit** (verifying `import`/export parity, GLSL `attribute`/`uniform` names vs JS callers, and CSS `--bg` vs WebGL `scene.background`/`fog`), `run_command`/`run_python` tests, and `visual_inspect` (hero + mid-scroll contrast/header-bleed/layout checks), wait for real outputs, and report an honest JSON pass/fail verdict citing only directly observed results."
     ),
 }
@@ -822,6 +836,7 @@ def _run_role_agent(
     owned_files: Optional[List[str]] = None,
     new_chat_override: Optional[bool] = None,
     defer_visual_gate: bool = False,
+    skill_appointment: Optional[SkillAppointment] = None,
 ) -> Dict[str, Any]:
     """Execute one scoped subagent call under strict tool allowlist and thread-mode continuity policy."""
     stage_label = label or role
@@ -886,6 +901,8 @@ def _run_role_agent(
         loop_kwargs["new_chat_override"] = new_chat_override
     if defer_visual_gate:
         loop_kwargs["defer_visual_gate"] = True
+    if skill_appointment is not None:
+        loop_kwargs["skill_appointment"] = skill_appointment
     res = execute_agent_loop(stage_prompt, state, client, **loop_kwargs)
     if str(role or "").lower() == "architect" and isinstance(res, dict) and res.get("ok"):
         from .toolchain import validate_architect_toolchain_plan
@@ -1454,12 +1471,13 @@ def run_orchestrated_turn(
                 include_security_note=False,
             )
             if directive:
-                kwargs["prompt"] += "\n\n" + directive
+                kwargs["prompt"] = directive + "\n\n" + kwargs["prompt"]
+            kwargs["skill_appointment"] = sec_appt
             stage_res = _run_role_agent(**kwargs)
         else:
             stage_skills = _select_stage_skills(stage_role, owned_arg, appointment, stage_label=stage_label)
             if stage_label.startswith("repair#"):
-                extras = [s for s in ("systematic-debugging", "verification-before-completion") if s not in stage_skills]
+                extras = [s for s in ("systematic-debugging", "engineering-workflow") if s not in stage_skills]
                 if extras:
                     stage_skills = (*stage_skills, *extras)[:4]
             stage_appt = SkillAppointment(
@@ -1477,7 +1495,8 @@ def run_orchestrated_turn(
                 include_security_note=stage_role in ("architect", "coder"),
             )
             if directive:
-                kwargs["prompt"] += "\n\n" + directive
+                kwargs["prompt"] = directive + "\n\n" + kwargs["prompt"]
+            kwargs["skill_appointment"] = stage_appt
             stage_res = _run_role_agent(**kwargs)
         res_prov = str((stage_res or {}).get("model") or getattr(state, "model", cur_prov) or cur_prov)
         res_chat = str((stage_res or {}).get("chat_url") or _stage_chat_key(stage_role, sess_ov, res_prov))

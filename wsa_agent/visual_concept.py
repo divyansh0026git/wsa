@@ -39,6 +39,10 @@ _PURE_INFO_RE = re.compile(
     r"^\s*(?:explain|what\s+is|what\s+are|why\s+does|how\s+does|summarize|read|check|list|run\s+pytest)\b",
     re.IGNORECASE,
 )
+_EXPLICIT_CONCEPT_REQUEST_RE = re.compile(
+    r"\b(?:mockup|mock\s*up|wireframe|concept\s+(?:image|preview|art)|ui\s+preview|visual\s+preview|regenerate\s+(?:preview|mockup|concept))\b",
+    re.IGNORECASE,
+)
 
 
 def is_frontend_visual_prompt(
@@ -52,7 +56,7 @@ def is_frontend_visual_prompt(
     if appointment is not None:
         cats = set(getattr(appointment, "categories", ()) or ())
         if bool(getattr(appointment, "is_website_build", False)) or bool(
-            cats & {"UI & Anti-Slop", "3D, Shaders & Motion", "Website Build"}
+            cats & {"3D, UI & Cinematic Craft", "UI & Anti-Slop", "3D, Shaders & Motion", "Website Build"}
         ):
             return True
     has_visual = bool(_FRONTEND_VISUAL_RE.search(txt))
@@ -431,6 +435,27 @@ def _generate_single_concept(
     }
 
 
+def _cleanup_draft_images(project_root: Path, rel_paths: List[str]) -> None:
+    """Delete unapproved draft `.wsa_concepts/*` images safely when rejected or skipped."""
+    if not rel_paths:
+        return
+    concepts_dir = (Path(project_root) / ".wsa_concepts").resolve()
+    for rel in rel_paths:
+        rel_s = str(rel or "").replace("\\", "/").strip()
+        if not rel_s:
+            continue
+        try:
+            target = (Path(project_root) / rel_s).resolve()
+            target.relative_to(concepts_dir)
+        except (OSError, ValueError):
+            continue
+        if target.is_file():
+            try:
+                target.unlink()
+            except OSError:
+                pass
+
+
 def maybe_run_visual_concept_gate(
     user_input: str,
     state: Any,
@@ -443,8 +468,7 @@ def maybe_run_visual_concept_gate(
     Pre-Orchestrator Visual Concept Mockup & Approval Gate.
 
     Prompts before Architecture Planning when building a UI, website, or dashboard.
-    Delegates image creation cleanly to ChatGPT (direct prompt) or Gemini (Create image
-    tool selection) when the active agent is Claude/DeepSeek/Venice, pauses for user
+    Delegates image creation cleanly to ChatGPT (direct prompt), pauses for user
     `y/n` approval until satisfied, and saves approved concept images + metadata to
     `state.approved_design_concepts` for automatic cross-account/cross-model transfer.
     """
@@ -453,6 +477,12 @@ def maybe_run_visual_concept_gate(
     if mode == "off" or bool(getattr(state, "skip_visual_concept", False)):
         return no_op
     if not is_frontend_visual_prompt(user_input, appointment=appointment):
+        return no_op
+    if (
+        mode == "auto"
+        and bool(getattr(state, "approved_design_concepts", None))
+        and not _EXPLICIT_CONCEPT_REQUEST_RE.search(str(user_input or ""))
+    ):
         return no_op
 
     is_interactive = input_fn is not None or (sys.stdin.isatty() and sys.stdout.isatty())
@@ -599,11 +629,14 @@ def maybe_run_visual_concept_gate(
             reply_preview=str(gen_res.get("description") or ""),
             input_fn=input_fn,
         )
+        proj_root = Path(getattr(state, "project_root", Path.cwd()))
         if choice == "n":
+            _cleanup_draft_images(proj_root, list(gen_res.get("image_paths") or []))
             refinements.append(extra)
             R.print_info(f"Regenerating '{cur_title}' with your updated details...")
             continue
         if choice == "s":
+            _cleanup_draft_images(proj_root, list(gen_res.get("image_paths") or []))
             if not approved_views:
                 return no_op
             break

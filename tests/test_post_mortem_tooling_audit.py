@@ -266,3 +266,36 @@ def test_system_prompt_declares_windows_powershell():
     assert "Get-ChildItem -Force" in prompts.SYSTEM_PROMPT
     assert "PowerShell" in prompts.CLAUDE_SYSTEM_PROMPT
     assert len(prompts.CLAUDE_SYSTEM_PROMPT) < 3000
+
+
+def test_capture_visual_inspection_first_run_no_diff_file_and_single_report_diff_line(tmp_path):
+    """First clean capture must not hit UnboundLocalError on diff_bytes or write visual_diff_* when include_diff=False."""
+    import io
+    from unittest.mock import MagicMock, patch
+    from PIL import Image
+
+    fake_cdp = MagicMock()
+    fake_cdp.__enter__.return_value = fake_cdp
+    fake_cdp.console_errors = []
+    fake_cdp.page_exceptions = []
+    fake_cdp.failed_requests = []
+    fake_cdp.evaluate.return_value = {"viewport": {"width": 1440, "height": 900}, "marks": [], "scroll": {"width": 1440, "height": 900}}
+    fake_cdp.run_actions.return_value = []
+    fake_cdp.eval_results = []
+
+    im = Image.new("RGB", (320, 240), (14, 18, 28))
+    buf = io.BytesIO()
+    im.save(buf, format="PNG")
+    fake_cdp.screenshot_png.return_value = buf.getvalue()
+
+    with patch.object(visual, "_HeadlessCDPClient", return_value=fake_cdp), \
+         patch.object(visual, "find_chromium_binary", return_value="fake_chrome.exe"), \
+         patch.dict(visual._PREVIOUS_CAPTURES, {}, clear=True):
+        res1 = visual.capture_visual_inspection("https://127.0.0.1:5999", project_root=tmp_path, include_diff=False)
+        res2 = visual.capture_visual_inspection("https://127.0.0.1:5999", project_root=tmp_path, include_diff=False)
+
+    assert res1["ok"] is True
+    assert len(res1["individual_images"]) == 1
+    assert not any("PIXEL DIFF" in it["label"] for it in res2["individual_images"])
+    rep = format_visual_report(res2)
+    assert rep.count("pixels changed") == 1

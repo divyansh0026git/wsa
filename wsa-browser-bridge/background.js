@@ -7,7 +7,7 @@
  */
 
 const LOCAL_API = "http://127.0.0.1:8081";
-const GEMINI_RUNTIME_REV = 10;
+const GEMINI_RUNTIME_REV = 11;
 
 const EXPORT_ORDER = [
   "SID", "HSID", "SSID", "APISID", "SAPISID", "SIDCC", "OSID",
@@ -2081,12 +2081,12 @@ async function ensurePageRuntime(tabId, provider = "gemini", world = "MAIN") {
     target: { tabId },
     world,
     func: (rtKey, rtVer, needsUtils, rtRev) => Boolean(
-      (!needsUtils || (globalThis.__wsaDomUtils && globalThis.__wsaDomUtils.version === 3 && globalThis.__wsaDomUtils.rev === 12 && typeof globalThis.__wsaDomUtils.detectPromptTooLongMessage === "function")) &&
+      (!needsUtils || (globalThis.__wsaDomUtils && globalThis.__wsaDomUtils.version === 3 && globalThis.__wsaDomUtils.rev === 14 && typeof globalThis.__wsaDomUtils.detectPromptTooLongMessage === "function")) &&
       globalThis[rtKey] &&
       globalThis[rtKey].version === rtVer &&
       globalThis[rtKey].rev === rtRev
     ),
-    args: [spec.runtimeKey, spec.runtimeVersion, Boolean(spec.needsDomUtils), p === "gemini" ? GEMINI_RUNTIME_REV : (p === "chatgpt" ? 9 : (p === "claude" ? 8 : 7))],
+    args: [spec.runtimeKey, spec.runtimeVersion, Boolean(spec.needsDomUtils), p === "gemini" ? GEMINI_RUNTIME_REV : (p === "chatgpt" ? 11 : (p === "claude" ? 9 : 8))],
   });
   if (probe?.[0]?.result) return true;
   if (spec.needsDomUtils) {
@@ -2160,7 +2160,7 @@ async function cancelActiveRelayJob(job) {
 
 async function extractGeneratedImagesFromTab(tabId, provider) {
   try {
-    const arr = await chrome.scripting.executeScript({
+    const runExtractScript = () => chrome.scripting.executeScript({
       target: { tabId },
       world: "MAIN",
       func: async (prov) => {
@@ -2225,7 +2225,11 @@ async function extractGeneratedImagesFromTab(tabId, provider) {
             const h = Number(img.naturalHeight || img.height || 0);
             if (!img.complete || w < 180 || h < 180) continue;
             const clsStr = typeof img.className === "string" ? img.className : String(img.className?.baseVal || "");
-            if (/(?:avatar|profile|favicon|emoji|logo)/i.test((img.alt || "") + " " + clsStr)) continue;
+            const altStr = String(img.alt || "");
+            const isChromeCls = /(?:avatar|profile|favicon|emoji|logo)/i.test(clsStr);
+            const isSmallChromeAlt = Math.min(w, h) < 360 && /(?:avatar|profile|favicon|emoji|logo)/i.test(altStr);
+            const isExactChromeAlt = /^(?:user\s+avatar|profile\s+(?:photo|picture|image)|favicon|site\s+logo)$/i.test(altStr.trim());
+            if (isChromeCls || isSmallChromeAlt || isExactChromeAlt) continue;
             seen.add(src);
 
             let dataUrl = "";
@@ -2288,7 +2292,13 @@ async function extractGeneratedImagesFromTab(tabId, provider) {
       },
       args: [provider],
     });
-    const rawItems = Array.isArray(arr?.[0]?.result) ? arr[0].result : [];
+    let arr = await runExtractScript();
+    let rawItems = Array.isArray(arr?.[0]?.result) ? arr[0].result : [];
+    if (provider === "chatgpt" && rawItems.length === 0) {
+      await sleep(1200);
+      arr = await runExtractScript();
+      rawItems = Array.isArray(arr?.[0]?.result) ? arr[0].result : [];
+    }
     const finalized = [];
     for (let i = 0; i < rawItems.length && finalized.length < 4; i++) {
       const item = rawItems[i];
@@ -2922,31 +2932,33 @@ async function acquireAndStartRelay() {
     };
     if (!await setStoredActiveJob(job)) return;
     // Notify the local server once submission (and any verified image upload) is confirmed.
-    try {
-      const stagePayload = {
-        id: job.reqId,
-        client_id: job.clientId,
-        provider,
-        stage: "submitted",
-        model: job.modelBadge || "",
-        seq: 0,
-      };
-      if (typeof startRes.images_attached === "boolean") {
-        stagePayload.images_attached = startRes.images_attached;
-      }
-      if (typeof startRes.upload_ms === "number" && startRes.upload_ms >= 0) {
-        stagePayload.upload_ms = Math.round(startRes.upload_ms);
-      }
-      if (typeof startRes.submit_ms === "number" && startRes.submit_ms >= 0) {
-        stagePayload.submit_ms = Math.round(startRes.submit_ms);
-      }
-      fetch(`${LOCAL_API}/pending-progress`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        signal: AbortSignal.timeout(2500),
-        body: JSON.stringify(stagePayload),
-      }).catch(() => {});
-    } catch { /* best effort stage notification */ }
+    if (startRes.submitted_effect !== false || startRes.send_clicked !== false) {
+      try {
+        const stagePayload = {
+          id: job.reqId,
+          client_id: job.clientId,
+          provider,
+          stage: "submitted",
+          model: job.modelBadge || "",
+          seq: 0,
+        };
+        if (typeof startRes.images_attached === "boolean") {
+          stagePayload.images_attached = startRes.images_attached;
+        }
+        if (typeof startRes.upload_ms === "number" && startRes.upload_ms >= 0) {
+          stagePayload.upload_ms = Math.round(startRes.upload_ms);
+        }
+        if (typeof startRes.submit_ms === "number" && startRes.submit_ms >= 0) {
+          stagePayload.submit_ms = Math.round(startRes.submit_ms);
+        }
+        fetch(`${LOCAL_API}/pending-progress`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          signal: AbortSignal.timeout(2500),
+          body: JSON.stringify(stagePayload),
+        }).catch(() => {});
+      } catch { /* best effort stage notification */ }
+    }
     scheduleActiveJobPoll(180);
   } catch (e) {
     if ((await getStoredActiveJob())?.reqId === pending.id) {
@@ -4803,6 +4815,50 @@ function _domInstallPageRuntimeFn() {
 
   function readErrorBanner() {
     const msgs = [];
+    const extractBannerTextNoEditor = (el) => {
+      if (!el) return "";
+      const isEdOrTurn = (n) => {
+        if (!n || n.nodeType !== 1) return false;
+        const t = (n.tagName || "").toLowerCase();
+        if (t === "textarea" || t === "input" || t === "script" || t === "style" || t === "svg" || t === "pre" || t === "code" || t === "message-content" || t === "model-response") return true;
+        const ce = typeof n.getAttribute === "function" ? n.getAttribute("contenteditable") : null;
+        if (ce === "true" || (ce === "" && typeof n.hasAttribute === "function" && n.hasAttribute("contenteditable"))) return true;
+        try {
+          if (typeof n.matches === "function" && n.matches("[contenteditable='true'], textarea, input, message-content, model-response")) return true;
+        } catch { /* ignore */ }
+        return false;
+      };
+      let hasInside = false;
+      try {
+        hasInside = typeof el.querySelector === "function" && Boolean(el.querySelector("[contenteditable='true'], textarea, input"));
+      } catch { hasInside = false; }
+      const kidsTop = (el.childNodes && el.childNodes.length) ? el.childNodes : (el.children && el.children.length ? el.children : null);
+      if (!hasInside && (!kidsTop || !kidsTop.length)) {
+        return (el.textContent || "").replace(/\s+/g, " ").trim();
+      }
+      let buf = "";
+      const walk = (node) => {
+        if (!node || buf.length > 1600) return;
+        if (node.nodeType === 3) {
+          const txt = (node.nodeValue ?? node.textContent ?? "").trim();
+          if (txt) buf += (buf ? " " : "") + txt;
+          return;
+        }
+        if (node.nodeType !== 1 || isEdOrTurn(node) || !isVisibleElement(node)) return;
+        const kids = (node.childNodes && node.childNodes.length) ? node.childNodes : (node.children && node.children.length ? node.children : null);
+        if (!kids || !kids.length) {
+          const txt = (node.textContent || "").trim();
+          if (txt) buf += (buf ? " " : "") + txt;
+          return;
+        }
+        for (const ch of kids) {
+          walk(ch);
+          if (buf.length > 1600) break;
+        }
+      };
+      walk(el);
+      return buf.replace(/\s+/g, " ").trim();
+    };
     const selectors = [
       "mat-dialog-container", "[role='dialog']", "[role='alertdialog']", "[role='alert']", "[role='status']",
       ".snackbar", "simple-snack-bar", "[data-testid*='limit' i]", "[data-test-id*='limit' i]",
@@ -4810,21 +4866,21 @@ function _domInstallPageRuntimeFn() {
       "[class*='pill' i]", "[class*='card' i]", "[aria-label*='limit' i]", "[aria-label*='resets' i]"
     ];
     for (const el of document.querySelectorAll(selectors.join(", "))) {
-      const rawT = (el.textContent || "").replace(/\s+/g, " ").trim();
-      if (!rawT || rawT.length > 1500) continue;
       if (!isVisibleElement(el)) continue;
+      const rawT = extractBannerTextNoEditor(el);
+      if (!rawT || rawT.length > 1500) continue;
       if (!msgs.includes(rawT)) msgs.push(rawT);
     }
     // Pre-check document text without reflow; only inspect compact non-prose cards when limit text exists
     const bodyText = document.body?.textContent || "";
-    if (/\b(?:limit\s+(?:has\s+been\s+)?reached|resets?\s+(?:at|in|on)?\s*\d+|reset\s+usage\b|usage\s+will\s+reset|limit\s+resets?)\b/i.test(bodyText)) {
-      const limitBannerRe = /\b(?:limit\s+(?:has\s+been\s+)?reached|resets?\s+(?:at|in|on)?\s*\d+|reset\s+usage\b|usage\s+will\s+reset|limit\s+resets?)\b/i;
+    const limitBannerRe = /\b(?:out\s+of\s+(?:free\s+)?messages|(?:0|zero|no)\s+messages\s+(?:left|remaining)|free\s+messages\s+until|limit\s+(?:has\s+been\s+)?reached|resets?\s+(?:at|in|on)?\s*\d+|reset\s+usage\b|usage\s+will\s+reset|limit\s+resets?)\b/i;
+    if (limitBannerRe.test(bodyText)) {
       for (const el of document.querySelectorAll("div, p, span, section, aside, [role='region']")) {
         if (el.children && el.children.length > 4) continue;
-        const t = (el.textContent || "").replace(/\s+/g, " ").trim();
-        if (!t || t.length > 250 || !limitBannerRe.test(t)) continue;
-        if (el.closest?.("message-content, model-response, .markdown, .model-response-text")) continue;
+        if (el.closest?.("message-content, model-response, .markdown, .model-response-text, [contenteditable='true'], textarea, input")) continue;
         if (!isVisibleElement(el)) continue;
+        const t = extractBannerTextNoEditor(el);
+        if (!t || t.length > 250 || !limitBannerRe.test(t)) continue;
         if (!msgs.includes(t)) msgs.push(t);
       }
     }
@@ -4859,9 +4915,9 @@ function _domInstallPageRuntimeFn() {
     const raw = String(text || "").trim();
     if (!raw) return "";
     const softPctRe = /\b(?:over\s+|nearly\s+|almost\s+|approaching\s+|used\s+)?(?:[1-9]?\d)\s*%\s+of\s+(?:your\s+)?(?:\S+\s+){0,3}(?:limit|limi|quota|usage)\b/i;
-    const hardBlockRe = /\b(?:reached|exceeded|hit|exhausted|will\s+reset|resets?\s+(?:at|in|after|on)|reset\s+usage|0\s+messages|out\s+of\s+(?:free\s+)?messages|upgrade\s+to\s+pro\s+to\s+(?:continue|chat|send)|cannot\s+send|try\s+again\s+(?:later|at|in)|until\s+\d)\b/i;
+    const hardBlockRe = /\b(?:reached|exceeded|hit|exhausted|will\s+reset|resets?\s+(?:at|in|after|on)|reset\s+usage|0\s+messages|out\s+of\s+(?:free\s+)?messages|free\s+messages\s+until|upgrade\s+to\s+pro\s+to\s+(?:continue|chat|send)|cannot\s+send|try\s+again\s+(?:later|at|in)|until\s+\d)\b/i;
     const isSoftOnly = (s) => softPctRe.test(s) && !hardBlockRe.test(s);
-    const re = /(?:you(?:'|’)?ve|you\s+have)\s+(?:reached|hit|exceeded)(?:\s+\S+){0,6}\s+(?:cap|limit)|(?:rate|usage|message|hourly|daily(?:\s+(?:chat|message|free))?|weekly|monthly|\d+\s*[- ]?\s*hour|plan|free|session|reasoning|thinking|deepthink|search|credit)\s+limit\b(?:\s+(?:has\s+been\s+)?(?:reached|exceeded|hit|will\s+reset|resets))?|\blimit\s+(?:has\s+been\s+)?(?:reached|exceeded|resets|will\s+reset)|(?:out\s+of\s+(?:free\s+)?messages|(?:0|zero|no)\s+messages\s+(?:left|remaining)|(?:out\s+of|insufficient|no)\s+(?:venice\s+)?credits|upgrade\s+to\s+pro\s+to\s+(?:continue|chat|send)|too\s+many\s+(?:concurrent\s+)?requests|resource[_\s-]*exhausted|quota\s+exceeded|(?:server|service|system|model)\s+is\s+(?:currently\s+)?busy|high\s+(?:demand|traffic)|http\s*(?:error\s*)?429\b|responses\s+will\s+use\s+(?:another|a\s+different|the\s+mini|gemini\s+flash-lite|flash-lite|flash\s+lite)\b|\bswitched\s+to\s+(?:gemini\s+)?(?:flash-lite|flash\s+lite)\b|\busing\s+(?:gemini\s+)?(?:auto|flash-lite|flash\s+lite|flash)\s+until\s+(?:your\s+)?(?:limit\s+resets?|\d+:\d+|\w+\s+resets?)\b|\b(?:switched\s+to|responses\s+will\s+use)\s+(?:gemini\s+)?(?:auto|flash-lite|flash\s+lite|flash)\s+(?:because|due\s+to|after)\s+(?:reaching\s+)?(?:your\s+)?limit\b|\breset\s+usage\s+(?:on|at|in)?\b|\busage\s+will\s+reset\b|\blimit\s+resets?\b|\b(?:you(?:'|’)?ve|you\s+have)\s+reached\s+(?:your\s+|the\s+)?(?:gemini\s+)?(?:pro|advanced)?\s*limit\b|\b(?:gemini\s+)?(?:pro|advanced)\s+(?:limit|quota)\s+(?:reached|exceeded|hit)\b|\breached\s+(?:your|the)?\s*(?:daily|hourly|usage|message)?\s*limit\s+for\s+gemini\b)/i;
+    const re = /(?:you(?:'|’)?ve|you\s+have)\s+(?:reached|hit|exceeded)(?:\s+\S+){0,6}\s+(?:cap|limit)|(?:rate|usage|message|hourly|daily(?:\s+(?:chat|message|free))?|weekly|monthly|\d+\s*[- ]?\s*hour|plan|free|session|reasoning|thinking|deepthink|search|credit)\s+limit\b(?:\s+(?:has\s+been\s+)?(?:reached|exceeded|hit|will\s+reset|resets))?|\blimit\s+(?:has\s+been\s+)?(?:reached|exceeded|resets|will\s+reset)|(?:out\s+of\s+(?:free\s+)?messages|\bfree\s+messages\s+until\b|(?:0|zero|no)\s+messages\s+(?:left|remaining)|(?:out\s+of|insufficient|no)\s+(?:venice\s+)?credits|upgrade\s+to\s+pro\s+to\s+(?:continue|chat|send)|too\s+many\s+(?:concurrent\s+)?requests|resource[_\s-]*exhausted|quota\s+exceeded|(?:server|service|system|model)\s+is\s+(?:currently\s+)?busy|high\s+(?:demand|traffic)|http\s*(?:error\s*)?429\b|responses\s+will\s+use\s+(?:another|a\s+different|the\s+mini|gemini\s+flash-lite|flash-lite|flash\s+lite)\b|\bswitched\s+to\s+(?:gemini\s+)?(?:flash-lite|flash\s+lite)\b|\busing\s+(?:gemini\s+)?(?:auto|flash-lite|flash\s+lite|flash)\s+until\s+(?:your\s+)?(?:limit\s+resets?|\d+:\d+|\w+\s+resets?)\b|\b(?:switched\s+to|responses\s+will\s+use)\s+(?:gemini\s+)?(?:auto|flash-lite|flash\s+lite|flash)\s+(?:because|due\s+to|after)\s+(?:reaching\s+)?(?:your\s+)?limit\b|\breset\s+usage\s+(?:on|at|in)?\b|\busage\s+will\s+reset\b|\blimit\s+resets?\b|\b(?:you(?:'|’)?ve|you\s+have)\s+reached\s+(?:your\s+|the\s+)?(?:gemini\s+)?(?:pro|advanced)?\s*limit\b|\b(?:gemini\s+)?(?:pro|advanced)\s+(?:limit|quota)\s+(?:reached|exceeded|hit)\b|\breached\s+(?:your|the)?\s*(?:daily|hourly|usage|message)?\s*limit\s+for\s+gemini\b)/i;
     if (isBanner) {
       const parts = raw.split(/\s*\|\s*|\r?\n+|(?<=[.!?])\s+/).map(p => p.replace(/\s+/g, " ").trim()).filter(Boolean);
       for (const seg of parts) {
@@ -4912,7 +4968,7 @@ function _domInstallPageRuntimeFn() {
 
   globalThis.__wsaRuntime = {
     version: 2,
-    rev: 10,
+    rev: 11,
     log,
     computeTailDomRange,
     isVisibleElement,
@@ -5977,7 +6033,7 @@ async function handleBrowserCommand(cmd) {
 }
 
 function _claudeInstallPageRuntimeFn() {
-  if (globalThis.__wsaClaudeRuntime && globalThis.__wsaClaudeRuntime.version === 4 && globalThis.__wsaClaudeRuntime.rev === 8) {
+  if (globalThis.__wsaClaudeRuntime && globalThis.__wsaClaudeRuntime.version === 4 && globalThis.__wsaClaudeRuntime.rev === 9) {
     return true;
   }
 
@@ -6804,13 +6860,10 @@ function _claudeInstallPageRuntimeFn() {
 
   function setClaudePromptText(editorEl, promptText) {
     const cleanText = String(promptText || "").replace(/\r\n/g, "\n");
+    const isLongText = cleanText.length > 1200 || cleanText.split("\n").length > 15;
     editorEl.focus();
     selectClaudeEditorContents(editorEl);
     let inserted = false;
-    // Native insertText in Chromium inserts multi-line text into Selection atomically without Enter-key submission
-    try {
-      inserted = Boolean(document.execCommand && document.execCommand("insertText", false, cleanText));
-    } catch { /* ignore */ }
     const expNorm = normalizeCompareText(cleanText);
     const probePrefix = expNorm.slice(0, 24).trim();
     const probeTail = expNorm.slice(-24).trim();
@@ -6825,6 +6878,26 @@ function _claudeInstallPageRuntimeFn() {
       }
       return true;
     };
+    if (isLongText && typeof ClipboardEvent === "function" && typeof DataTransfer === "function") {
+      try {
+        const dt = new DataTransfer();
+        dt.setData("text/plain", cleanText);
+        editorEl.dispatchEvent(new ClipboardEvent("paste", {
+          bubbles: true,
+          cancelable: true,
+          clipboardData: dt,
+        }));
+        if (hasExpectedText()) {
+          inserted = true;
+        }
+      } catch { /* ignore */ }
+    }
+    // Native insertText in Chromium inserts multi-line text into Selection atomically without Enter-key submission
+    if (!inserted && !isLongText) {
+      try {
+        inserted = Boolean(document.execCommand && document.execCommand("insertText", false, cleanText));
+      } catch { /* ignore */ }
+    }
     if (!inserted || !hasExpectedText()) {
       try {
         if (typeof ClipboardEvent === "function" && typeof DataTransfer === "function") {
@@ -6942,15 +7015,74 @@ function _claudeInstallPageRuntimeFn() {
   }
 
   function readErrorBanner() {
+    const u = globalThis.__wsaDomUtils;
+    const extractSafe = (el) => {
+      if (u && typeof u.extractBannerTextExcludingEditor === "function") {
+        return u.extractBannerTextExcludingEditor(el);
+      }
+      const skipNode = (n) => {
+        if (!n || n.nodeType !== 1) return false;
+        const t = (n.tagName || "").toLowerCase();
+        if (t === "textarea" || t === "input" || t === "script" || t === "style" || t === "svg" || t === "pre" || t === "code") return true;
+        const ce = typeof n.getAttribute === "function" ? n.getAttribute("contenteditable") : null;
+        if (ce === "true" || (ce === "" && typeof n.hasAttribute === "function" && n.hasAttribute("contenteditable"))) return true;
+        const cds = (typeof n.getAttribute === "function" ? (n.getAttribute("data-cds") || "") : "").toLowerCase();
+        if (cds === "assistantmessage" || cds === "usermessage") return true;
+        const tid = (typeof n.getAttribute === "function" ? (n.getAttribute("data-testid") || "") : "").toLowerCase();
+        if (tid === "assistant-message" || tid === "user-message" || tid === "chat-input") return true;
+        return Boolean(typeof n.getAttribute === "function" && n.getAttribute("data-message-author-role"));
+      };
+      let buf = "";
+      const walk = (n) => {
+        if (!n || buf.length > 1600) return;
+        if (n.nodeType === 3) {
+          const v = (n.nodeValue ?? n.textContent ?? "").trim();
+          if (v) buf += (buf ? " " : "") + v;
+          return;
+        }
+        if (n.nodeType !== 1 || skipNode(n) || !isVisible(n)) return;
+        const kids = (n.childNodes && n.childNodes.length) ? n.childNodes : (n.children && n.children.length ? n.children : null);
+        if (!kids || !kids.length) {
+          const v = (n.textContent || n.innerText || "").trim();
+          if (v) buf += (buf ? " " : "") + v;
+          return;
+        }
+        for (const ch of kids) {
+          walk(ch);
+          if (buf.length > 1600) break;
+        }
+      };
+      walk(el);
+      return buf.replace(/\s+/g, " ").trim();
+    };
     const msgs = [];
+    const pushUnique = (t) => {
+      if (t && t.length <= 1500 && !msgs.includes(t)) msgs.push(t);
+    };
     for (const el of document.querySelectorAll(
       "[role='alert'], [role='status'], [role='dialog'], [data-testid*='limit' i], " +
       "[data-testid*='banner' i], [data-testid*='toast' i], [data-testid*='error' i], " +
       "[class*='toast' i], [class*='banner' i], [class*='alert' i]"
     )) {
       if (!isVisible(el)) continue;
-      const t = (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
-      if (t && t.length <= 1500) msgs.push(t);
+      pushUnique(extractSafe(el));
+    }
+    if (u && typeof u.scanCompactLimitBanners === "function") {
+      for (const t of u.scanCompactLimitBanners()) pushUnique(t);
+    } else {
+      const hintRe = /\b(?:out\s+of\s+(?:free\s+)?messages|(?:0|zero|no)\s+messages\s+(?:left|remaining)|free\s+messages\s+until|(?:limit|quota|cap)\s+(?:has\s+been\s+)?(?:reached|exceeded|hit|resets?|will\s+reset)|(?:reached|hit|exceeded)\s+(?:your|the|our)\s+(?:\S+\s+){0,4}(?:limit|cap|quota)|resets?\s+(?:at|in|after|on)\s*\d+|reset\s+usage\b|usage\s+will\s+reset|upgrade\s+to\s+pro\s+to\s+(?:continue|chat|send))\b/i;
+      const bodyNode = typeof document !== "undefined" ? (document.body || document) : null;
+      const bodyText = bodyNode ? (bodyNode.textContent || bodyNode.innerText || "") : "";
+      if (hintRe.test(bodyText)) {
+        for (const el of document.querySelectorAll("div, p, span, section, aside, [role='region']")) {
+          if (el.children && el.children.length > 5) continue;
+          if (el.closest?.("[contenteditable='true'], textarea, input, pre, code, [data-cds='AssistantMessage'], [data-cds='UserMessage'], [data-testid='assistant-message'], [data-testid='user-message'], .standard-markdown, .progressive-markdown, article")) continue;
+          if (!isVisible(el)) continue;
+          const t = extractSafe(el);
+          if (!t || t.length > 320 || !hintRe.test(t)) continue;
+          pushUnique(t);
+        }
+      }
     }
     return msgs.join(" | ");
   }
@@ -6983,9 +7115,9 @@ function _claudeInstallPageRuntimeFn() {
     const raw = String(text || "").trim();
     if (!raw) return "";
     const softPctRe = /\b(?:over\s+|nearly\s+|almost\s+|approaching\s+|used\s+)?(?:[1-9]?\d)\s*%\s+of\s+(?:your\s+)?(?:\S+\s+){0,3}(?:limit|limi|quota|usage)\b/i;
-    const hardBlockRe = /\b(?:reached|exceeded|hit|exhausted|will\s+reset|resets?\s+(?:at|in|after|on)|reset\s+usage|0\s+messages|out\s+of\s+(?:free\s+)?messages|upgrade\s+to\s+pro\s+to\s+(?:continue|chat|send)|cannot\s+send|try\s+again\s+(?:later|at|in)|until\s+\d)\b/i;
+    const hardBlockRe = /\b(?:reached|exceeded|hit|exhausted|will\s+reset|resets?\s+(?:at|in|after|on)|reset\s+usage|0\s+messages|out\s+of\s+(?:free\s+)?messages|free\s+messages\s+until|upgrade\s+to\s+pro\s+to\s+(?:continue|chat|send)|cannot\s+send|try\s+again\s+(?:later|at|in)|until\s+\d)\b/i;
     const isSoftOnly = (s) => softPctRe.test(s) && !hardBlockRe.test(s);
-    const re = /(?:you(?:'|’)?ve|you\s+have)\s+(?:reached|hit|exceeded)(?:\s+\S+){0,6}\s+(?:cap|limit)|(?:rate|usage|message|hourly|daily(?:\s+(?:chat|message|free))?|weekly|monthly|\d+\s*[- ]?\s*hour|plan|free|session|reasoning|thinking|deepthink|search|credit)\s+limit\b(?:\s+(?:has\s+been\s+)?(?:reached|exceeded|hit|will\s+reset|resets))?|\blimit\s+(?:has\s+been\s+)?(?:reached|exceeded|resets|will\s+reset)|(?:out\s+of\s+(?:free\s+)?messages|(?:0|zero|no)\s+messages\s+(?:left|remaining)|(?:out\s+of|insufficient|no)\s+(?:venice\s+)?credits|upgrade\s+to\s+pro\s+to\s+(?:continue|chat|send)|too\s+many\s+(?:concurrent\s+)?requests|resource[_\s-]*exhausted|quota\s+exceeded|(?:server|service|system|model)\s+is\s+(?:currently\s+)?busy|high\s+(?:demand|traffic)|http\s*(?:error\s*)?429\b|responses\s+will\s+use\s+(?:another|a\s+different|the\s+mini|gemini\s+flash-lite|flash-lite|flash\s+lite)\b|\bswitched\s+to\s+(?:gemini\s+)?(?:flash-lite|flash\s+lite)\b|\busing\s+(?:gemini\s+)?(?:auto|flash-lite|flash\s+lite|flash)\s+until\s+(?:your\s+)?(?:limit\s+resets?|\d+:\d+|\w+\s+resets?)\b|\b(?:switched\s+to|responses\s+will\s+use)\s+(?:gemini\s+)?(?:auto|flash-lite|flash\s+lite|flash)\s+(?:because|due\s+to|after)\s+(?:reaching\s+)?(?:your\s+)?limit\b|\breset\s+usage\s+(?:on|at|in)?\b|\busage\s+will\s+reset\b|\blimit\s+resets?\b|\b(?:you(?:'|’)?ve|you\s+have)\s+reached\s+(?:your\s+|the\s+)?(?:gemini\s+)?(?:pro|advanced)?\s*limit\b|\b(?:gemini\s+)?(?:pro|advanced)\s+(?:limit|quota)\s+(?:reached|exceeded|hit)\b|\breached\s+(?:your|the)?\s*(?:daily|hourly|usage|message)?\s*limit\s+for\s+gemini\b)/i;
+    const re = /(?:you(?:'|’)?ve|you\s+have)\s+(?:reached|hit|exceeded)(?:\s+\S+){0,6}\s+(?:cap|limit)|(?:rate|usage|message|hourly|daily(?:\s+(?:chat|message|free))?|weekly|monthly|\d+\s*[- ]?\s*hour|plan|free|session|reasoning|thinking|deepthink|search|credit)\s+limit\b(?:\s+(?:has\s+been\s+)?(?:reached|exceeded|hit|will\s+reset|resets))?|\blimit\s+(?:has\s+been\s+)?(?:reached|exceeded|resets|will\s+reset)|(?:out\s+of\s+(?:free\s+)?messages|\bfree\s+messages\s+until\b|(?:0|zero|no)\s+messages\s+(?:left|remaining)|(?:out\s+of|insufficient|no)\s+(?:venice\s+)?credits|upgrade\s+to\s+pro\s+to\s+(?:continue|chat|send)|too\s+many\s+(?:concurrent\s+)?requests|resource[_\s-]*exhausted|quota\s+exceeded|(?:server|service|system|model)\s+is\s+(?:currently\s+)?busy|high\s+(?:demand|traffic)|http\s*(?:error\s*)?429\b|responses\s+will\s+use\s+(?:another|a\s+different|the\s+mini|gemini\s+flash-lite|flash-lite|flash\s+lite)\b|\bswitched\s+to\s+(?:gemini\s+)?(?:flash-lite|flash\s+lite)\b|\busing\s+(?:gemini\s+)?(?:auto|flash-lite|flash\s+lite|flash)\s+until\s+(?:your\s+)?(?:limit\s+resets?|\d+:\d+|\w+\s+resets?)\b|\b(?:switched\s+to|responses\s+will\s+use)\s+(?:gemini\s+)?(?:auto|flash-lite|flash\s+lite|flash)\s+(?:because|due\s+to|after)\s+(?:reaching\s+)?(?:your\s+)?limit\b|\breset\s+usage\s+(?:on|at|in)?\b|\busage\s+will\s+reset\b|\blimit\s+resets?\b|\b(?:you(?:'|’)?ve|you\s+have)\s+reached\s+(?:your\s+|the\s+)?(?:gemini\s+)?(?:pro|advanced)?\s*limit\b|\b(?:gemini\s+)?(?:pro|advanced)\s+(?:limit|quota)\s+(?:reached|exceeded|hit)\b|\breached\s+(?:your|the)?\s*(?:daily|hourly|usage|message)?\s*limit\s+for\s+gemini\b)/i;
     if (isBanner) {
       const parts = raw.split(/\s*\|\s*|\r?\n+|(?<=[.!?])\s+/).map(p => p.replace(/\s+/g, " ").trim()).filter(Boolean);
       for (const seg of parts) {
@@ -7030,7 +7162,7 @@ function _claudeInstallPageRuntimeFn() {
 
   globalThis.__wsaClaudeRuntime = {
     version: 4,
-    rev: 8,
+    rev: 9,
     turns: Object.create(null),
     findEditor: findClaudeEditor,
     findSendButton: findClaudeSendButton,
@@ -7054,24 +7186,35 @@ async function _claudeStartTurnFn(reqId, prompt, images = []) {
   if (!rt || rt.version !== 4) {
     return { ok: false, error: "Claude page runtime missing" };
   }
+  const checkClaudeBannerError = () => {
+    if (typeof rt.readErrorBanner !== "function") return "";
+    const banner = rt.readErrorBanner();
+    if (!banner) return "";
+    const tooLong = typeof rt.detectPromptTooLongMessage === "function" ? rt.detectPromptTooLongMessage(banner, true) : "";
+    if (tooLong) return `[PROMPT_TOO_LONG] Claude: ${tooLong}`;
+    const limitHit = typeof rt.detectLimitMessage === "function" ? rt.detectLimitMessage(banner, true) : "";
+    if (limitHit || /\blimit\s+reached\b/i.test(banner)) {
+      return `[LIMIT_REACHED] Claude: ${limitHit || banner}`;
+    }
+    return "";
+  };
+  const preErr = checkClaudeBannerError();
+  if (preErr) {
+    return { ok: false, error: preErr };
+  }
   const sleepMs = ms => new Promise(r => setTimeout(r, ms));
   let editor = rt.findEditor();
   for (let i = 0; !editor && i < 80; i++) {
-    if (i >= 6 && typeof rt.readErrorBanner === "function" && typeof rt.detectLimitMessage === "function") {
-      const earlyLimit = rt.detectLimitMessage(rt.readErrorBanner(), true);
-      if (earlyLimit) {
-        return { ok: false, error: `[LIMIT_REACHED] Claude: ${earlyLimit}` };
-      }
+    if (i >= 6) {
+      const waitErr = checkClaudeBannerError();
+      if (waitErr) return { ok: false, error: waitErr };
     }
     await sleepMs(250);
     editor = rt.findEditor();
   }
   if (!editor) {
-    const missingBanner = typeof rt.readErrorBanner === "function" ? rt.readErrorBanner() : "";
-    const missingLimit = typeof rt.detectLimitMessage === "function" ? rt.detectLimitMessage(missingBanner, true) : "";
-    if (missingLimit) {
-      return { ok: false, error: `[LIMIT_REACHED] Claude: ${missingLimit}` };
-    }
+    const missingErr = checkClaudeBannerError();
+    if (missingErr) return { ok: false, error: missingErr };
     return {
       ok: false,
       error: "Claude prompt editor not found after 20s. Make sure claude.ai is open and signed in.",
@@ -7087,11 +7230,8 @@ async function _claudeStartTurnFn(reqId, prompt, images = []) {
     const tAttachStart = monoNow();
     const attachRes = await rt.attachImagesToClaude(images, editor);
     if (attachRes && attachRes.verified === false) {
-      const errBanner = typeof rt.readErrorBanner === "function" ? rt.readErrorBanner() : "";
-      const limitHit = typeof rt.detectLimitMessage === "function" ? rt.detectLimitMessage(errBanner, true) : "";
-      if (limitHit) {
-        return { ok: false, error: `[LIMIT_REACHED] Claude: ${limitHit}` };
-      }
+      const attachErr = checkClaudeBannerError();
+      if (attachErr) return { ok: false, error: attachErr };
       return {
         ok: false,
         error: `[IMAGE_ATTACH_FAILED] Claude: ${attachRes.error || "Image upload could not be verified before sending."}`,
@@ -7116,6 +7256,10 @@ async function _claudeStartTurnFn(reqId, prompt, images = []) {
   const maxBtnWait = imagesAttached ? 40 : 20;
   let sendBtn = rt.findSendButton(rt.findEditor() || editor);
   for (let i = 0; !sendBtn && i < maxBtnWait; i++) {
+    if (i === 0 || i % 4 === 0) {
+      const midErr = checkClaudeBannerError();
+      if (midErr) return { ok: false, error: midErr };
+    }
     if (i === 8 || (imagesAttached && i === 24)) {
       rt.setPromptText(rt.findEditor() || editor, prompt);
     } else if ((i === 4 || i === 12 || i === 20) && typeof Event === "function") {
@@ -7128,6 +7272,10 @@ async function _claudeStartTurnFn(reqId, prompt, images = []) {
     await sleepMs(150);
     sendBtn = rt.findSendButton(rt.findEditor() || editor);
   }
+  if (!sendBtn) {
+    const noBtnErr = checkClaudeBannerError();
+    if (noBtnErr) return { ok: false, error: noBtnErr };
+  }
 
   const hasSubmitEffect = () => {
     if (rt.hasStopButton()) return true;
@@ -7138,18 +7286,26 @@ async function _claudeStartTurnFn(reqId, prompt, images = []) {
     return false;
   };
 
+  let submitMethod = "";
   if (typeof rt.triggerSubmit === "function") {
-    rt.triggerSubmit(editor, false);
+    submitMethod = rt.triggerSubmit(editor, false);
   } else if (sendBtn) {
     sendBtn.click();
+    submitMethod = "button";
   }
   await sleepMs(180);
   if (!hasSubmitEffect()) {
     await sleepMs(260);
     if (!hasSubmitEffect() && typeof rt.triggerSubmit === "function") {
-      rt.triggerSubmit(editor, true);
+      submitMethod = rt.triggerSubmit(editor, true) || submitMethod;
       await sleepMs(180);
     }
+  }
+  const submitEffect = hasSubmitEffect();
+  const sendClicked = Boolean(sendBtn || submitMethod === "button");
+  if (!submitEffect) {
+    const postSubErr = checkClaudeBannerError();
+    if (postSubErr) return { ok: false, error: postSubErr };
   }
 
   const now = Date.now();
@@ -7178,6 +7334,8 @@ async function _claudeStartTurnFn(reqId, prompt, images = []) {
     images_attached: imagesAttached,
     upload_ms: uploadMs,
     submit_ms: Math.max(0, Math.round(monoNow() - tTurnStart)),
+    submitted_effect: submitEffect,
+    send_clicked: sendClicked,
   };
 }
 
@@ -7245,6 +7403,37 @@ function _claudePollTurnFn(reqId) {
   }
 
   const quietMs = now - turn.lastChangeAt;
+  const pageBanner = typeof rt.readErrorBanner === "function" ? rt.readErrorBanner() : "";
+  if (!turn.lastText && pageBanner) {
+    if (typeof rt.detectPromptTooLongMessage === "function") {
+      const emptyPageTooLong = rt.detectPromptTooLongMessage(pageBanner, true);
+      if (emptyPageTooLong) {
+        delete rt.turns[reqId];
+        return {
+          done: false,
+          error: `[PROMPT_TOO_LONG] Claude: ${emptyPageTooLong}`,
+          text: "",
+          thinking: "",
+          model: rt.readModelBadge() || turn.modelBadge || "Claude Web",
+          url: pageUrl,
+        };
+      }
+    }
+    if (typeof rt.detectLimitMessage === "function") {
+      const emptyPageLimit = rt.detectLimitMessage(pageBanner, true);
+      if (emptyPageLimit) {
+        delete rt.turns[reqId];
+        return {
+          done: false,
+          error: `[LIMIT_REACHED] Claude: ${emptyPageLimit}`,
+          text: "",
+          thinking: "",
+          model: rt.readModelBadge() || turn.modelBadge || "Claude Web",
+          url: pageUrl,
+        };
+      }
+    }
+  }
   if (!isStillStreaming) {
     if (!turn.lastText && typeof rt.readSafeguardPausedCards === "function") {
       const sgCards = rt.readSafeguardPausedCards();
@@ -7262,7 +7451,6 @@ function _claudePollTurnFn(reqId) {
         };
       }
     }
-    const pageBanner = typeof rt.readErrorBanner === "function" ? rt.readErrorBanner() : "";
     if (typeof rt.detectPromptTooLongMessage === "function") {
       const turnTooLong = curText ? rt.detectPromptTooLongMessage(curText) : "";
       const pageTooLong = pageBanner ? rt.detectPromptTooLongMessage(pageBanner, true) : "";
@@ -7309,6 +7497,34 @@ function _claudePollTurnFn(reqId) {
       rt.triggerSubmit(liveEd, (turn.submitRetries || 0) >= 1);
       turn.submitRetries = (turn.submitRetries || 0) + 1;
       turn.lastRetryAt = now;
+    } else {
+      const noBtnBanner = pageBanner || (typeof rt.readErrorBanner === "function" ? rt.readErrorBanner() : "");
+      const noBtnTooLong = typeof rt.detectPromptTooLongMessage === "function" ? rt.detectPromptTooLongMessage(noBtnBanner, true) : "";
+      if (noBtnTooLong) {
+        delete rt.turns[reqId];
+        return {
+          done: false,
+          error: `[PROMPT_TOO_LONG] Claude: ${noBtnTooLong}`,
+          text: "",
+          thinking: "",
+          model: rt.readModelBadge() || turn.modelBadge || "Claude Web",
+          url: pageUrl,
+        };
+      }
+      const noBtnLimit = typeof rt.detectLimitMessage === "function" ? rt.detectLimitMessage(noBtnBanner, true) : "";
+      if (noBtnLimit) {
+        delete rt.turns[reqId];
+        return {
+          done: false,
+          error: `[LIMIT_REACHED] Claude: ${noBtnLimit}`,
+          text: "",
+          thinking: "",
+          model: rt.readModelBadge() || turn.modelBadge || "Claude Web",
+          url: pageUrl,
+        };
+      }
+      turn.noSendBtnChecks = (turn.noSendBtnChecks || 0) + 1;
+      turn.lastRetryAt = now;
     }
   }
 
@@ -7323,7 +7539,7 @@ function _claudePollTurnFn(reqId) {
     (latest?.stoppedByUser || /\byou stopped claude['’]?s response\b/i.test(`${curThinking}\n${curText}\n${turn.lastThinking}`))
   );
   const emptyStalledAfterActivity = Boolean(turn.sawActivity && !turn.lastText && !isStillStreaming && quietMs >= 10000);
-  const stuckUnsentStall = Boolean(promptUnsent && (turn.submitRetries || 0) >= 3 && (now - turn.startedAt) >= 14000);
+  const stuckUnsentStall = Boolean(promptUnsent && ((turn.submitRetries || 0) >= 3 || (turn.noSendBtnChecks || 0) >= 3) && (now - turn.startedAt) >= 14000);
   const neverStartedStall = Boolean(!turn.sawActivity && !isStillStreaming && (now - turn.startedAt) >= 45000);
   if (stoppedByUser || emptyStalledAfterActivity || stuckUnsentStall || neverStartedStall) {
     const fallbackBanner = typeof rt.readErrorBanner === "function" ? rt.readErrorBanner() : "";
@@ -7373,7 +7589,7 @@ function _installWsaDomUtilsFn() {
   if (
     globalThis.__wsaDomUtils &&
     globalThis.__wsaDomUtils.version === 3 &&
-    globalThis.__wsaDomUtils.rev === 12 &&
+    globalThis.__wsaDomUtils.rev === 14 &&
     typeof globalThis.__wsaDomUtils.detectPromptTooLongMessage === "function"
   ) {
     return true;
@@ -8278,7 +8494,7 @@ function _installWsaDomUtilsFn() {
         }
       } catch { /* ignore */ }
     }
-    if (!inserted) {
+    if (!inserted && !isLongText) {
       try {
         inserted = Boolean(document.execCommand && document.execCommand("insertText", false, textToInsert));
       } catch { /* ignore */ }
@@ -8448,6 +8664,120 @@ function _installWsaDomUtilsFn() {
     return "enter";
   }
 
+  const EDITOR_OR_TURN_SEL =
+    "[contenteditable='true'], textarea, input, [data-cds='AssistantMessage'], [data-cds='UserMessage'], " +
+    "[data-testid='assistant-message'], [data-testid='user-message'], [data-message-author-role], " +
+    "message-content, model-response, .ds-message";
+  const PROSE_EXCLUDE_SEL =
+    EDITOR_OR_TURN_SEL +
+    ", pre, code, .standard-markdown, .progressive-markdown, .font-claude-response, " +
+    ".font-claude-message, .markdown, .prose, .model-response-text, article";
+
+  function hasEditorOrTurnProps(node) {
+    if (!node || node.nodeType !== 1) return false;
+    const tag = (node.tagName || "").toLowerCase();
+    if (
+      tag === "textarea" || tag === "input" || tag === "script" || tag === "style" ||
+      tag === "svg" || tag === "pre" || tag === "code" ||
+      tag === "message-content" || tag === "model-response"
+    ) {
+      return true;
+    }
+    const ce = typeof node.getAttribute === "function" ? node.getAttribute("contenteditable") : null;
+    if (ce === "true" || (ce === "" && typeof node.hasAttribute === "function" && node.hasAttribute("contenteditable"))) {
+      return true;
+    }
+    const cds = (typeof node.getAttribute === "function" ? (node.getAttribute("data-cds") || "") : "").toLowerCase();
+    if (cds === "assistantmessage" || cds === "usermessage") return true;
+    const tid = (typeof node.getAttribute === "function" ? (node.getAttribute("data-testid") || "") : "").toLowerCase();
+    if (tid === "assistant-message" || tid === "user-message" || tid === "chat-input") return true;
+    if (typeof node.getAttribute === "function" && node.getAttribute("data-message-author-role")) return true;
+    const cls = getClassStr(node);
+    if (/\bds-message\b/.test(cls)) return true;
+    try {
+      if (typeof node.matches === "function" && node.matches(EDITOR_OR_TURN_SEL)) return true;
+    } catch { /* ignore */ }
+    return false;
+  }
+
+  function hasExcludedAncestor(node, extraSel = "") {
+    const sel = extraSel ? `${PROSE_EXCLUDE_SEL}, ${extraSel}` : PROSE_EXCLUDE_SEL;
+    try {
+      if (typeof node?.closest === "function" && node.closest(sel)) return true;
+    } catch { /* ignore */ }
+    let cur = node;
+    for (let depth = 0; cur && depth < 32; depth++) {
+      if (hasEditorOrTurnProps(cur)) return true;
+      const tag = (cur.tagName || "").toLowerCase();
+      const cls = getClassStr(cur);
+      if (
+        tag === "article" ||
+        /\b(?:standard-markdown|progressive-markdown|font-claude-response|font-claude-message|markdown|prose|model-response-text)\b/.test(cls)
+      ) {
+        return true;
+      }
+      cur = cur.parentElement || null;
+    }
+    return false;
+  }
+
+  function extractBannerTextExcludingEditor(el) {
+    if (!el) return "";
+    let hasInside = false;
+    try {
+      hasInside = typeof el.querySelector === "function" && Boolean(el.querySelector(EDITOR_OR_TURN_SEL));
+    } catch {
+      hasInside = false;
+    }
+    const kidsTop = (el.childNodes && el.childNodes.length) ? el.childNodes : (el.children && el.children.length ? el.children : null);
+    if (!hasInside && (!kidsTop || !kidsTop.length)) {
+      return (el.textContent || el.innerText || "").replace(/\s+/g, " ").trim();
+    }
+    let buf = "";
+    const walk = (node) => {
+      if (!node || buf.length > 1600) return;
+      if (node.nodeType === 3) {
+        const txt = (node.nodeValue ?? node.textContent ?? "").trim();
+        if (txt) buf += (buf ? " " : "") + txt;
+        return;
+      }
+      if (node.nodeType !== 1) return;
+      if (hasEditorOrTurnProps(node)) return;
+      if (!isVisible(node)) return;
+      const kids = (node.childNodes && node.childNodes.length) ? node.childNodes : (node.children && node.children.length ? node.children : null);
+      if (!kids || !kids.length) {
+        const txt = (node.textContent || node.innerText || "").trim();
+        if (txt) buf += (buf ? " " : "") + txt;
+        return;
+      }
+      for (const ch of kids) {
+        walk(ch);
+        if (buf.length > 1600) break;
+      }
+    };
+    walk(el);
+    return buf.replace(/\s+/g, " ").trim();
+  }
+
+  function scanCompactLimitBanners(extraExcludeSel = "") {
+    const out = [];
+    const bodyNode = typeof document !== "undefined" ? (document.body || document) : null;
+    if (!bodyNode) return out;
+    const bodyText = bodyNode.textContent || bodyNode.innerText || "";
+    const hintRe = /\b(?:out\s+of\s+(?:free\s+)?messages|(?:0|zero|no)\s+messages\s+(?:left|remaining)|free\s+messages\s+until|(?:limit|quota|cap)\s+(?:has\s+been\s+)?(?:reached|exceeded|hit|resets?|will\s+reset)|(?:reached|hit|exceeded)\s+(?:your|the|our)\s+(?:\S+\s+){0,4}(?:limit|cap|quota)|resets?\s+(?:at|in|after|on)\s*\d+|reset\s+usage\b|usage\s+will\s+reset|upgrade\s+to\s+pro\s+to\s+(?:continue|chat|send)|(?:out\s+of|insufficient|no)\s+(?:venice\s+)?credits)\b/i;
+    if (!hintRe.test(bodyText)) return out;
+    if (typeof document?.querySelectorAll !== "function") return out;
+    for (const el of document.querySelectorAll("div, p, span, section, aside, [role='region']")) {
+      if (el.children && el.children.length > 5) continue;
+      if (hasExcludedAncestor(el, extraExcludeSel)) continue;
+      if (!isVisible(el)) continue;
+      const t = extractBannerTextExcludingEditor(el);
+      if (!t || t.length > 320 || !hintRe.test(t)) continue;
+      if (!out.includes(t)) out.push(t);
+    }
+    return out;
+  }
+
   function detectPromptTooLongMessage(text, isBanner = false) {
     const raw = String(text || "").trim();
     if (!raw) return "";
@@ -8470,9 +8800,9 @@ function _installWsaDomUtilsFn() {
     const raw = String(text || "").trim();
     if (!raw) return "";
     const softPctRe = /\b(?:over\s+|nearly\s+|almost\s+|approaching\s+|used\s+)?(?:[1-9]?\d)\s*%\s+of\s+(?:your\s+)?(?:\S+\s+){0,3}(?:limit|limi|quota|usage)\b/i;
-    const hardBlockRe = /\b(?:reached|exceeded|hit|exhausted|will\s+reset|resets?\s+(?:at|in|after|on)|reset\s+usage|0\s+messages|out\s+of\s+(?:free\s+)?messages|upgrade\s+to\s+pro\s+to\s+(?:continue|chat|send)|cannot\s+send|try\s+again\s+(?:later|at|in)|until\s+\d)\b/i;
+    const hardBlockRe = /\b(?:reached|exceeded|hit|exhausted|will\s+reset|resets?\s+(?:at|in|after|on)|reset\s+usage|0\s+messages|out\s+of\s+(?:free\s+)?messages|free\s+messages\s+until|upgrade\s+to\s+pro\s+to\s+(?:continue|chat|send)|cannot\s+send|try\s+again\s+(?:later|at|in)|until\s+\d)\b/i;
     const isSoftOnly = (s) => softPctRe.test(s) && !hardBlockRe.test(s);
-    const re = /(?:you(?:'|’)?ve|you\s+have)\s+(?:reached|hit|exceeded)(?:\s+\S+){0,6}\s+(?:cap|limit)|(?:rate|usage|message|hourly|daily(?:\s+(?:chat|message|free))?|weekly|monthly|\d+\s*[- ]?\s*hour|plan|free|session|reasoning|thinking|deepthink|search|credit)\s+limit\b(?:\s+(?:has\s+been\s+)?(?:reached|exceeded|hit|will\s+reset|resets))?|\blimit\s+(?:has\s+been\s+)?(?:reached|exceeded|resets|will\s+reset)|(?:out\s+of\s+(?:free\s+)?messages|(?:0|zero|no)\s+messages\s+(?:left|remaining)|(?:out\s+of|insufficient|no)\s+(?:venice\s+)?credits|upgrade\s+to\s+pro\s+to\s+(?:continue|chat|send)|too\s+many\s+(?:concurrent\s+)?requests|resource[_\s-]*exhausted|quota\s+exceeded|(?:server|service|system|model)\s+is\s+(?:currently\s+)?busy|high\s+(?:demand|traffic)|http\s*(?:error\s*)?429\b|responses\s+will\s+use\s+(?:another|a\s+different|the\s+mini|gemini\s+flash-lite|flash-lite|flash\s+lite)\b|\bswitched\s+to\s+(?:gemini\s+)?(?:flash-lite|flash\s+lite)\b|\busing\s+(?:gemini\s+)?(?:auto|flash-lite|flash\s+lite|flash)\s+until\s+(?:your\s+)?(?:limit\s+resets?|\d+:\d+|\w+\s+resets?)\b|\b(?:switched\s+to|responses\s+will\s+use)\s+(?:gemini\s+)?(?:auto|flash-lite|flash\s+lite|flash)\s+(?:because|due\s+to|after)\s+(?:reaching\s+)?(?:your\s+)?limit\b|\breset\s+usage\s+(?:on|at|in)?\b|\busage\s+will\s+reset\b|\blimit\s+resets?\b|\b(?:you(?:'|’)?ve|you\s+have)\s+reached\s+(?:your\s+|the\s+)?(?:gemini\s+)?(?:pro|advanced)?\s*limit\b|\b(?:gemini\s+)?(?:pro|advanced)\s+(?:limit|quota)\s+(?:reached|exceeded|hit)\b|\breached\s+(?:your|the)?\s*(?:daily|hourly|usage|message)?\s*limit\s+for\s+gemini\b)/i;
+    const re = /(?:you(?:'|’)?ve|you\s+have)\s+(?:reached|hit|exceeded)(?:\s+\S+){0,6}\s+(?:cap|limit)|(?:rate|usage|message|hourly|daily(?:\s+(?:chat|message|free))?|weekly|monthly|\d+\s*[- ]?\s*hour|plan|free|session|reasoning|thinking|deepthink|search|credit)\s+limit\b(?:\s+(?:has\s+been\s+)?(?:reached|exceeded|hit|will\s+reset|resets))?|\blimit\s+(?:has\s+been\s+)?(?:reached|exceeded|resets|will\s+reset)|(?:out\s+of\s+(?:free\s+)?messages|\bfree\s+messages\s+until\b|(?:0|zero|no)\s+messages\s+(?:left|remaining)|(?:out\s+of|insufficient|no)\s+(?:venice\s+)?credits|upgrade\s+to\s+pro\s+to\s+(?:continue|chat|send)|too\s+many\s+(?:concurrent\s+)?requests|resource[_\s-]*exhausted|quota\s+exceeded|(?:server|service|system|model)\s+is\s+(?:currently\s+)?busy|high\s+(?:demand|traffic)|http\s*(?:error\s*)?429\b|responses\s+will\s+use\s+(?:another|a\s+different|the\s+mini|gemini\s+flash-lite|flash-lite|flash\s+lite)\b|\bswitched\s+to\s+(?:gemini\s+)?(?:flash-lite|flash\s+lite)\b|\busing\s+(?:gemini\s+)?(?:auto|flash-lite|flash\s+lite|flash)\s+until\s+(?:your\s+)?(?:limit\s+resets?|\d+:\d+|\w+\s+resets?)\b|\b(?:switched\s+to|responses\s+will\s+use)\s+(?:gemini\s+)?(?:auto|flash-lite|flash\s+lite|flash)\s+(?:because|due\s+to|after)\s+(?:reaching\s+)?(?:your\s+)?limit\b|\breset\s+usage\s+(?:on|at|in)?\b|\busage\s+will\s+reset\b|\blimit\s+resets?\b|\b(?:you(?:'|’)?ve|you\s+have)\s+reached\s+(?:your\s+|the\s+)?(?:gemini\s+)?(?:pro|advanced)?\s*limit\b|\b(?:gemini\s+)?(?:pro|advanced)\s+(?:limit|quota)\s+(?:reached|exceeded|hit)\b|\breached\s+(?:your|the)?\s*(?:daily|hourly|usage|message)?\s*limit\s+for\s+gemini\b)/i;
     if (isBanner) {
       const parts = raw.split(/\s*\|\s*|\r?\n+|(?<=[.!?])\s+/).map(p => p.replace(/\s+/g, " ").trim()).filter(Boolean);
       for (const seg of parts) {
@@ -8569,6 +8899,17 @@ function _installWsaDomUtilsFn() {
     const maxBtnWait = imagesAttached ? 40 : 20;
     let sendBtn = rt.findSendButton(rt.findEditor() || editor);
     for (let i = 0; !sendBtn && i < maxBtnWait; i++) {
+      if ((i === 0 || i % 4 === 0) && typeof rt.readErrorBanner === "function") {
+        const midBanner = rt.readErrorBanner();
+        const midTooLong = detectPromptTooLongMessage(midBanner, true);
+        if (midTooLong) {
+          return { ok: false, error: `[PROMPT_TOO_LONG] ${provLabel}: ${midTooLong}` };
+        }
+        const midLimit = detectLimitMessage(midBanner, true);
+        if (midLimit || /\blimit\s+reached\b/i.test(midBanner)) {
+          return { ok: false, error: `[LIMIT_REACHED] ${provLabel}: ${midLimit || midBanner}` };
+        }
+      }
       if (i === 8 || (imagesAttached && i === 24)) {
         const liveEd = rt.findEditor() || editor;
         if (liveEd) setEditablePromptText(liveEd, prompt);
@@ -8582,6 +8923,17 @@ function _installWsaDomUtilsFn() {
       await sleepMs(150);
       sendBtn = rt.findSendButton(rt.findEditor() || editor);
     }
+    if (!sendBtn && typeof rt.readErrorBanner === "function") {
+      const noBtnBanner = rt.readErrorBanner();
+      const noBtnTooLong = detectPromptTooLongMessage(noBtnBanner, true);
+      if (noBtnTooLong) {
+        return { ok: false, error: `[PROMPT_TOO_LONG] ${provLabel}: ${noBtnTooLong}` };
+      }
+      const noBtnLimit = detectLimitMessage(noBtnBanner, true);
+      if (noBtnLimit || /\blimit\s+reached\b/i.test(noBtnBanner)) {
+        return { ok: false, error: `[LIMIT_REACHED] ${provLabel}: ${noBtnLimit || noBtnBanner}` };
+      }
+    }
 
     const hasSubmitEffect = () => {
       if (rt.hasStopButton()) return true;
@@ -8592,13 +8944,26 @@ function _installWsaDomUtilsFn() {
       return false;
     };
 
-    triggerSendSubmission(rt, editor, false);
+    let submitMethod = triggerSendSubmission(rt, editor, false);
     await sleepMs(180);
     if (!hasSubmitEffect()) {
       await sleepMs(260);
       if (!hasSubmitEffect()) {
-        triggerSendSubmission(rt, editor, true);
+        submitMethod = triggerSendSubmission(rt, editor, true) || submitMethod;
         await sleepMs(180);
+      }
+    }
+    const submitEffect = hasSubmitEffect();
+    const sendClicked = Boolean(sendBtn || submitMethod === "button");
+    if (!submitEffect && typeof rt.readErrorBanner === "function") {
+      const postSubBanner = rt.readErrorBanner();
+      const postSubTooLong = detectPromptTooLongMessage(postSubBanner, true);
+      if (postSubTooLong) {
+        return { ok: false, error: `[PROMPT_TOO_LONG] ${provLabel}: ${postSubTooLong}` };
+      }
+      const postSubLimit = detectLimitMessage(postSubBanner, true);
+      if (postSubLimit || /\blimit\s+reached\b/i.test(postSubBanner)) {
+        return { ok: false, error: `[LIMIT_REACHED] ${provLabel}: ${postSubLimit || postSubBanner}` };
       }
     }
 
@@ -8631,6 +8996,8 @@ function _installWsaDomUtilsFn() {
       images_attached: imagesAttached,
       upload_ms: uploadMs,
       submit_ms: Math.max(0, Math.round(monoNow() - tTurnStart)),
+      submitted_effect: submitEffect,
+      send_clicked: sendClicked,
     };
   }
 
@@ -8756,8 +9123,34 @@ function _installWsaDomUtilsFn() {
     }
 
     const quietMs = now - turn.lastChangeAt;
+    const pageBannerText = typeof rt.readErrorBanner === "function" ? rt.readErrorBanner() : "";
+    if (!turn.lastText && pageBannerText) {
+      const emptyPageTooLong = detectPromptTooLongMessage(pageBannerText, true);
+      if (emptyPageTooLong && (pageBannerText !== (turn.beforeBanner || "") || (now - turn.startedAt) >= 1200)) {
+        delete rt.turns[reqId];
+        return {
+          done: false,
+          error: `[PROMPT_TOO_LONG] ${label}: ${emptyPageTooLong}`,
+          text: "",
+          thinking: "",
+          model: rt.readModelBadge() || turn.modelBadge || defaultModel,
+          url: pageUrl,
+        };
+      }
+      const emptyPageLimit = detectLimitMessage(pageBannerText, true);
+      if (emptyPageLimit) {
+        delete rt.turns[reqId];
+        return {
+          done: false,
+          error: `[LIMIT_REACHED] ${label}: ${emptyPageLimit}`,
+          text: "",
+          thinking: "",
+          model: rt.readModelBadge() || turn.modelBadge || defaultModel,
+          url: pageUrl,
+        };
+      }
+    }
     if (!isStillStreaming) {
-      const pageBannerText = typeof rt.readErrorBanner === "function" ? rt.readErrorBanner() : "";
       const turnTooLong = curText ? detectPromptTooLongMessage(curText) : "";
       const pageTooLong = pageBannerText ? detectPromptTooLongMessage(pageBannerText, true) : "";
       const matchedTooLong = turnTooLong || (
@@ -8807,6 +9200,34 @@ function _installWsaDomUtilsFn() {
         triggerSendSubmission(rt, liveEd, (turn.submitRetries || 0) >= 1);
         turn.submitRetries = (turn.submitRetries || 0) + 1;
         turn.lastRetryAt = now;
+      } else {
+        const noBtnBanner = pageBannerText || (typeof rt.readErrorBanner === "function" ? rt.readErrorBanner() : "");
+        const noBtnTooLong = detectPromptTooLongMessage(noBtnBanner, true);
+        if (noBtnTooLong) {
+          delete rt.turns[reqId];
+          return {
+            done: false,
+            error: `[PROMPT_TOO_LONG] ${label}: ${noBtnTooLong}`,
+            text: "",
+            thinking: "",
+            model: rt.readModelBadge() || turn.modelBadge || defaultModel,
+            url: pageUrl,
+          };
+        }
+        const noBtnLimit = detectLimitMessage(noBtnBanner, true);
+        if (noBtnLimit) {
+          delete rt.turns[reqId];
+          return {
+            done: false,
+            error: `[LIMIT_REACHED] ${label}: ${noBtnLimit}`,
+            text: "",
+            thinking: "",
+            model: rt.readModelBadge() || turn.modelBadge || defaultModel,
+            url: pageUrl,
+          };
+        }
+        turn.noSendBtnChecks = (turn.noSendBtnChecks || 0) + 1;
+        turn.lastRetryAt = now;
       }
     }
 
@@ -8815,12 +9236,13 @@ function _installWsaDomUtilsFn() {
       !isStillStreaming &&
       (latest?.stoppedByUser || (opts.stoppedRe && opts.stoppedRe.test(`${curThinking}\n${curText}\n${turn.lastThinking}`)))
     );
-    const stalledTimeoutMs = turn.imageGen ? 60000 : 10000;
+    const stalledTimeoutMs = turn.imageGen ? 150000 : 10000;
     const emptyStalledAfterActivity = Boolean(
       turn.sawActivity && !turn.lastText && !turn.hasGeneratedImage && !isStillStreaming && quietMs >= stalledTimeoutMs
     );
-    const stuckUnsentStall = Boolean(promptUnsent && (turn.submitRetries || 0) >= 3 && (now - turn.startedAt) >= 14000);
-    const neverStartedStall = Boolean(!turn.sawActivity && !isStillStreaming && (now - turn.startedAt) >= 45000);
+    const stuckUnsentStall = Boolean(promptUnsent && ((turn.submitRetries || 0) >= 3 || (turn.noSendBtnChecks || 0) >= 3) && (now - turn.startedAt) >= 14000);
+    const neverStartedTimeoutMs = turn.imageGen ? 90000 : 45000;
+    const neverStartedStall = Boolean(!turn.sawActivity && !isStillStreaming && (now - turn.startedAt) >= neverStartedTimeoutMs);
     if (stoppedByUser || emptyStalledAfterActivity || stuckUnsentStall || neverStartedStall) {
       const fallbackBanner = typeof rt.readErrorBanner === "function" ? rt.readErrorBanner() : "";
       const tooLongMsg = detectPromptTooLongMessage(fallbackBanner, true);
@@ -8846,11 +9268,13 @@ function _installWsaDomUtilsFn() {
 
     let done = false;
     if (turn.imageGen) {
-      if (turn.hasGeneratedImage && !isStillStreaming && ((latest?.hasActionBar && quietMs >= 1000) || quietMs >= 2500)) {
-        done = true;
+      if (latest?.hasPendingImage && !turn.hasGeneratedImage) {
+        done = Boolean(!isStillStreaming && quietMs >= 120000);
+      } else if (turn.hasGeneratedImage && !isStillStreaming && ((latest?.hasActionBar && quietMs >= 1000) || quietMs >= 2500)) {
+        done = !latest?.hasPendingImage || quietMs >= 15000;
       } else if (!turn.hasGeneratedImage && turn.lastText && !isStillStreaming) {
-        const isCreatingMsg = /\b(?:creating\s+image|generating\s+image|getting\s+started)\b/i.test(turn.lastText);
-        done = isCreatingMsg ? (quietMs >= 20000) : Boolean((latest?.hasActionBar && quietMs >= 4000) || quietMs >= 6000);
+        const isCreatingMsg = /\b(?:creating\s+image|generating\s+image|getting\s+started|image\s+created|making\s+your\s+image|working\s+on\s+(?:the\s+|your\s+)?image)\b/i.test(turn.lastText);
+        done = isCreatingMsg ? (quietMs >= 90000) : Boolean((latest?.hasActionBar && quietMs >= 12000) || quietMs >= 18000);
       }
     } else {
       done = Boolean(
@@ -8876,7 +9300,7 @@ function _installWsaDomUtilsFn() {
 
   globalThis.__wsaDomUtils = {
     version: 3,
-    rev: 12,
+    rev: 14,
     getClassStr,
     isVisible,
     normalizeCompareText,
@@ -8887,6 +9311,8 @@ function _installWsaDomUtilsFn() {
     readEditorPromptText,
     isPromptStillInEditor,
     triggerSendSubmission,
+    extractBannerTextExcludingEditor,
+    scanCompactLimitBanners,
     detectPromptTooLongMessage,
     detectLimitMessage,
     startTurn,
@@ -8896,7 +9322,7 @@ function _installWsaDomUtilsFn() {
 }
 
 function _chatgptInstallPageRuntimeFn() {
-  if (globalThis.__wsaChatgptRuntime && globalThis.__wsaChatgptRuntime.version === 3 && globalThis.__wsaChatgptRuntime.rev === 9) {
+  if (globalThis.__wsaChatgptRuntime && globalThis.__wsaChatgptRuntime.version === 3 && globalThis.__wsaChatgptRuntime.rev === 11) {
     return true;
   }
   const u = globalThis.__wsaDomUtils;
@@ -9202,40 +9628,64 @@ function _chatgptInstallPageRuntimeFn() {
       }
     }
 
-    const countLargeTurnImages = (rootNode) => {
-      if (!rootNode) return 0;
+    const inspectTurnImages = (rootNode) => {
+      if (!rootNode) return { count: 0, pending: false };
       const seen = new Set();
       let count = 0;
+      let pending = false;
+      const isPendingMarker = (el) => {
+        if (!el || el.nodeType !== 1 || typeof el.matches !== "function") return false;
+        return (
+          el.matches("[data-testid*='image-gen' i], [aria-label*='Creating image' i], [aria-label*='Generating image' i], [class*='image-gen' i]")
+          && isVisible(el)
+        );
+      };
       const visit = (node) => {
         if (!node || seen.has(node)) return;
         seen.add(node);
+        if (isPendingMarker(node)) pending = true;
         if (node.tagName === "IMG") {
           if (!node.closest?.("[data-message-author-role='user'], .bg-user-message, [class*='user-message']")) {
             const w = Number(node.naturalWidth || node.width || 0);
             const h = Number(node.naturalHeight || node.height || 0);
             const cls = getClassStr(node);
-            if (node.complete && w >= 180 && h >= 180 && !/(?:avatar|profile|favicon|emoji|logo)/i.test((node.alt || "") + " " + cls)) {
-              count += 1;
+            const altStr = String(node.alt || "");
+            const isChromeCls = /(?:avatar|profile|favicon|emoji|logo)/i.test(cls);
+            const isExactChromeAlt = /^(?:user\s+avatar|profile\s+(?:photo|picture|image)|favicon|site\s+logo)$/i.test(altStr.trim());
+            const inButton = Boolean(node.closest?.("button, [role='button'], nav"));
+            if (!node.complete || (w === 0 && !inButton && (Number(node.width || 0) >= 80 || /dalle|image|generated/i.test(cls + " " + altStr)))) {
+              if (!isChromeCls && !isExactChromeAlt) pending = true;
+            } else {
+              const isSmallChromeAlt = Math.min(w, h) < 360 && /(?:avatar|profile|favicon|emoji|logo)/i.test(altStr);
+              if (node.complete && w >= 180 && h >= 180 && !isChromeCls && !isSmallChromeAlt && !isExactChromeAlt) {
+                count += 1;
+              }
             }
           }
         }
         if (node.shadowRoot) visit(node.shadowRoot);
         if (typeof node.querySelectorAll === "function") {
-          for (const img of node.querySelectorAll("img")) visit(img);
+          for (const el of node.querySelectorAll("img, [data-testid*='image-gen' i], [aria-label*='Creating image' i], [aria-label*='Generating image' i], [class*='image-gen' i]")) {
+            visit(el);
+          }
           for (const ch of node.querySelectorAll("*")) {
             if (ch.shadowRoot) visit(ch.shadowRoot);
           }
         }
       };
       visit(rootNode);
-      return count;
+      return { count, pending };
     };
-    let generatedImageCount = countLargeTurnImages(turnEl);
+    const imgTurnInfo = inspectTurnImages(turnEl);
+    let generatedImageCount = imgTurnInfo.count;
+    let hasPendingImage = imgTurnInfo.pending;
     if (generatedImageCount === 0 && searchScope && searchScope !== turnEl) {
-      generatedImageCount = countLargeTurnImages(searchScope);
+      const scopeInfo = inspectTurnImages(searchScope);
+      generatedImageCount = scopeInfo.count;
+      hasPendingImage = hasPendingImage || scopeInfo.pending;
     }
 
-    const stoppedByUser = Boolean(!text && !generatedImageCount && /\b(?:stopped generating|you stopped)\b/i.test(String(turnEl.innerText || turnEl.textContent || "")));
+    const stoppedByUser = Boolean(!text && !generatedImageCount && !hasPendingImage && /\b(?:stopped generating|you stopped)\b/i.test(String(turnEl.innerText || turnEl.textContent || "")));
     return {
       text,
       thinking,
@@ -9244,6 +9694,7 @@ function _chatgptInstallPageRuntimeFn() {
       stoppedByUser,
       generatedImageCount,
       hasGeneratedImage: generatedImageCount > 0,
+      hasPendingImage,
     };
   }
 
@@ -9257,17 +9708,20 @@ function _chatgptInstallPageRuntimeFn() {
 
   function readErrorBanner() {
     const msgs = [];
+    const pushUnique = (t) => {
+      if (t && t.length <= 1500 && !msgs.includes(t)) msgs.push(t);
+    };
     for (const el of document.querySelectorAll("[role='alert'], [role='status'], .text-token-text-error, [data-testid*='limit' i], [data-testid*='error' i], [data-testid*='toast' i], [class*='error' i], [class*='toast' i]")) {
       if (!isVisible(el)) continue;
-      const t = (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
-      if (t && t.length <= 1500 && !msgs.includes(t)) msgs.push(t);
+      pushUnique(u.extractBannerTextExcludingEditor(el));
     }
+    for (const t of u.scanCompactLimitBanners()) pushUnique(t);
     return msgs.join(" | ");
   }
 
   globalThis.__wsaChatgptRuntime = {
     version: 3,
-    rev: 9,
+    rev: 11,
     turns: Object.create(null),
     findEditor,
     findSendButton,
@@ -9305,7 +9759,7 @@ function _chatgptPollTurnFn(reqId) {
 }
 
 function _deepseekInstallPageRuntimeFn() {
-  if (globalThis.__wsaDeepseekRuntime && globalThis.__wsaDeepseekRuntime.version === 3 && globalThis.__wsaDeepseekRuntime.rev === 7) {
+  if (globalThis.__wsaDeepseekRuntime && globalThis.__wsaDeepseekRuntime.version === 3 && globalThis.__wsaDeepseekRuntime.rev === 8) {
     return true;
   }
   const u = globalThis.__wsaDomUtils;
@@ -9591,17 +10045,20 @@ function _deepseekInstallPageRuntimeFn() {
 
   function readErrorBanner() {
     const msgs = [];
+    const pushUnique = (t) => {
+      if (t && t.length <= 1500 && !msgs.includes(t)) msgs.push(t);
+    };
     for (const el of document.querySelectorAll("[role='alert'], .ds-toast, [class*='error' i], [class*='toast' i]")) {
       if (!isVisible(el)) continue;
-      const t = (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
-      if (t && t.length <= 1500) msgs.push(t);
+      pushUnique(u.extractBannerTextExcludingEditor(el));
     }
+    for (const t of u.scanCompactLimitBanners()) pushUnique(t);
     return msgs.join(" | ");
   }
 
   globalThis.__wsaDeepseekRuntime = {
     version: 3,
-    rev: 7,
+    rev: 8,
     turns: Object.create(null),
     findEditor,
     findSendButton,
@@ -9638,7 +10095,7 @@ function _deepseekPollTurnFn(reqId) {
 }
 
 function _veniceInstallPageRuntimeFn() {
-  if (globalThis.__wsaVeniceRuntime && globalThis.__wsaVeniceRuntime.version === 1 && globalThis.__wsaVeniceRuntime.rev === 7) {
+  if (globalThis.__wsaVeniceRuntime && globalThis.__wsaVeniceRuntime.version === 1 && globalThis.__wsaVeniceRuntime.rev === 8) {
     return true;
   }
   const u = globalThis.__wsaDomUtils;
@@ -10005,20 +10462,23 @@ function _veniceInstallPageRuntimeFn() {
 
   function readErrorBanner() {
     const msgs = [];
+    const pushUnique = (t) => {
+      if (!t || /^get pro access$/i.test(t) || t.length > 1500) return;
+      if (!msgs.includes(t)) msgs.push(t);
+    };
     for (const el of document.querySelectorAll(
       "[role='alert'], .chakra-alert, [id^='chakra-toast'] [role='status'], [role='region'][aria-live='polite'] [role='status'], [data-testid*='error' i], [data-testid*='limit' i], [data-testid*='toast' i]"
     )) {
       if (!isVisible(el) || el.matches("[role='progressbar'], button")) continue;
-      const t = (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
-      if (!t || /^get pro access$/i.test(t) || t.length > 1500) continue;
-      if (!msgs.includes(t)) msgs.push(t);
+      pushUnique(u.extractBannerTextExcludingEditor(el));
     }
+    for (const t of u.scanCompactLimitBanners("[role='progressbar'], button")) pushUnique(t);
     return msgs.join(" | ");
   }
 
   globalThis.__wsaVeniceRuntime = {
     version: 1,
-    rev: 7,
+    rev: 8,
     turns: Object.create(null),
     findEditor,
     findSendButton,

@@ -389,3 +389,55 @@ def test_judge_workflow_runs_live_thinking_spinner_and_closes(tmp_path):
     assert ("start",) in events
     assert ("think", "Evaluating scope") in events
     assert ("close",) in events
+
+
+def test_claude_out_of_free_messages_detected_and_second_account_limit_prompts_again(tmp_path):
+    """Out-of-free-messages banners classify as provider limits and 2nd-account limits re-prompt cleanly."""
+    from wsa_server import relay
+    from wsa_agent import client as wsa_client
+
+    banner_msg = "You are out of free messages until tomorrow at 1:30 AM"
+    assert relay.is_provider_limit_error(banner_msg) is True
+    assert relay.is_provider_limit_error(f"DOM relay error: [LIMIT_REACHED] Claude: {banner_msg}") is True
+
+    extracted = wsa_client._extract_limit_error_from_dict(
+        {"error": {"message": banner_msg, "provider": "claude"}},
+        status_code=200,
+    )
+    assert extracted is not None
+    assert extracted[0] == "claude"
+
+    state = SessionState(
+        project_root=tmp_path,
+        selected_model="claude",
+        permission_mode="auto",
+        auto_approve=True,
+    )
+    attempts = []
+
+    class TwoAccountLimitClient:
+        def stream(self, messages, model, **kwargs):
+            attempts.append((model, kwargs.get("new_chat"), kwargs.get("chat_url")))
+            if len(attempts) == 1:
+                raise ProviderLimitError(
+                    "DOM relay error: [LIMIT_REACHED] Claude: You are out of free messages until tomorrow at 1:10 AM",
+                    provider="claude",
+                )
+            if len(attempts) == 2:
+                raise ProviderLimitError(
+                    f"DOM relay error: [LIMIT_REACHED] Claude: {banner_msg}",
+                    provider="claude",
+                )
+            return {"content": "Completed cleanly on 3rd account.", "tool_calls": []}
+
+    with patch.object(agent.R.console, "input", side_effect=["c", "y", "c", "y"]) as ask, \
+         patch.object(agent, "_wait_for_account_switch_countdown", return_value=True) as countdown, \
+         patch.object(agent, "_reset_provider_chats_for_account_change") as reset_chats, \
+         patch.object(state, "save", return_value=""):
+        res = agent.execute_agent_loop("Finish visual polish", state, TwoAccountLimitClient(), quiet_ui=False)
+
+    assert res["ok"] is True
+    assert len(attempts) == 3
+    assert ask.call_count == 4  # Account 1 limit menu + y/n AND Account 2 limit menu + y/n
+    assert countdown.call_count == 2
+    assert reset_chats.call_count == 2

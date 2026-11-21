@@ -536,6 +536,62 @@ async function submittedStageReportsVerifiedUploadAndTimings() {
       assert.equal(sub.upload_ms, undefined);
     }
   }
+
+  // When both submitted_effect === false and send_clicked === false (e.g. disabled Send on limit hit),
+  // acquireAndStartRelay must NOT falsely post stage='submitted' (keeping server 70s send-stall armed).
+  {
+    const h = harness();
+    const tab = {id: 19, active: false, autoDiscardable: false, url: 'https://claude.ai/chat/c19'};
+    h.ctx.scanOpenSiteStates = async () => ({
+      ident: {clientId: 'test'},
+      hasAnyAiTab: true,
+      tabsByProvider: {claude: [tab]},
+      bestByProvider: {claude: tab},
+    });
+    const progressPosts = [];
+    h.ctx.fetch = async (url, opts) => {
+      if (url.includes('/pending-prompt?')) {
+        return {
+          ok: true,
+          headers: {get: () => null},
+          json: async () => ({
+            id: 'req-cl-nosub',
+            new_chat: false,
+            prompt: 'Inspect screenshot',
+            provider: 'claude',
+            images: [{filename: 'sheet.png', data: 'YQ=='}],
+          }),
+        };
+      }
+      if (url.endsWith('/pending-progress')) {
+        progressPosts.push(JSON.parse(opts.body));
+      }
+      return {ok: true, json: async () => ({ok: true})};
+    };
+    h.ctx.ensureAliveAiTab = async () => ({tab, recovered: false});
+    h.ctx.protectAiTabs = async () => {};
+    h.ctx.readLiveTabIdentity = async () => ({});
+    h.ctx.waitForConversationReady = async () => ({msgCount: 2, hasEditor: true});
+    h.ctx.ensurePageRuntime = async () => true;
+    h.ctx.chrome.scripting = {
+      executeScript: async opts => {
+        if (opts.func.name === '_claudeStartTurnFn') {
+          return [{result: {
+            ok: true,
+            images_attached: true,
+            upload_ms: 210,
+            submit_ms: 900,
+            submitted_effect: false,
+            send_clicked: false,
+          }}];
+        }
+        return [{result: {}}];
+      },
+    };
+    await h.run('checkAndRelay()');
+    await new Promise(setImmediate);
+    assert.equal(progressPosts.find(p => p.stage === 'submitted'), undefined);
+  }
 }
 
 async function longDeepThinkingTurnDoesNotTimeoutWhileStreaming() {
